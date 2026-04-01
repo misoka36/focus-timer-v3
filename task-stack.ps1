@@ -1,0 +1,1160 @@
+[CmdletBinding()]
+param(
+    [switch]$ValidateOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ([Threading.Thread]::CurrentThread.ApartmentState -ne [Threading.ApartmentState]::STA) {
+    throw 'task-stack.ps1 must run in STA mode. Launch with powershell.exe -STA.'
+}
+
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Xaml
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$script:AppRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:DataFilePath = Join-Path $script:AppRoot 'tasks.json'
+$script:AllTasks = [System.Collections.ArrayList]::new()
+
+$script:MainWindow = $null
+$script:CardBorder = $null
+$script:CollapsedTaskText = $null
+$script:ExpandedArea = $null
+$script:TaskListPanel = $null
+$script:TaskScrollViewer = $null
+$script:NewTaskTextBox = $null
+$script:AddTaskButton = $null
+
+$script:IsExpanded = $false
+$script:IsDragging = $false
+$script:DragStartPoint = $null
+$script:DragSourceTaskId = $null
+$script:DropPlaceholder = $null
+$script:DropInsertIndex = -1
+$script:CollapseDelayMs = 80
+$script:CollapseTimer = $null
+
+$script:NotifyIcon = $null
+$script:Mutex = $null
+$script:WpfApp = $null
+$script:IsShuttingDown = $false
+
+function Get-IsoUtcNow {
+    return (Get-Date).ToUniversalTime().ToString('o')
+}
+
+function Normalize-TaskText {
+    param(
+        [AllowNull()]
+        [string]$Text
+    )
+
+    if ($null -eq $Text) {
+        return ''
+    }
+
+    $normalized = $Text -replace "`r`n", "`n" -replace "`r", "`n"
+    return $normalized.Trim()
+}
+
+function Enter-SingleInstance {
+    $sha1 = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($script:AppRoot.ToLowerInvariant())
+        $hashBytes = $sha1.ComputeHash($pathBytes)
+        $hash = [System.BitConverter]::ToString($hashBytes).Replace('-', '')
+        $mutexName = "Local\TaskStackWpf_$hash"
+    }
+    finally {
+        $sha1.Dispose()
+    }
+
+    $createdNew = $false
+    $script:Mutex = [System.Threading.Mutex]::new($true, $mutexName, [ref]$createdNew)
+    return $createdNew
+}
+
+function Exit-SingleInstance {
+    if ($script:Mutex) {
+        try {
+            $null = $script:Mutex.ReleaseMutex()
+        }
+        catch {
+            # ignore
+        }
+        $script:Mutex.Dispose()
+        $script:Mutex = $null
+    }
+}
+
+function New-TaskObject {
+    param(
+        [string]$Id,
+        [string]$Text,
+        [int]$Order,
+        [string]$Status,
+        [string]$CreatedAt,
+        [string]$UpdatedAt,
+        [AllowNull()]
+        [string]$CompletedAt
+    )
+
+    return [pscustomobject]@{
+        id          = $Id
+        text        = $Text
+        order       = $Order
+        status      = $Status
+        createdAt   = $CreatedAt
+        updatedAt   = $UpdatedAt
+        completedAt = $CompletedAt
+    }
+}
+
+function Get-TaskById {
+    param([string]$TaskId)
+
+    return $script:AllTasks | Where-Object { $_.id -eq $TaskId } | Select-Object -First 1
+}
+
+function Get-ActiveTasks {
+    return @(
+        $script:AllTasks |
+        Where-Object { $_.status -eq 'active' } |
+        Sort-Object -Property @{ Expression = { [int]$_.order } }, @{ Expression = { $_.createdAt } }
+    )
+}
+
+function Normalize-ActiveOrder {
+    $active = @(Get-ActiveTasks)
+    for ($i = 0; $i -lt $active.Count; $i++) {
+        $active[$i].order = $i
+    }
+}
+
+function Convert-ActiveOrderV1ToV2 {
+    # v1: lower position = higher priority. v2: upper position = higher priority.
+    $legacyOrdered = @(
+        $script:AllTasks |
+        Where-Object { $_.status -eq 'active' } |
+        Sort-Object -Property @{ Expression = { [int]$_.order } }, @{ Expression = { $_.createdAt } }
+    )
+
+    [array]::Reverse($legacyOrdered)
+
+    for ($i = 0; $i -lt $legacyOrdered.Count; $i++) {
+        $legacyOrdered[$i].order = $i
+    }
+}
+
+function Initialize-TaskStore {
+    if (-not (Test-Path -LiteralPath $script:DataFilePath)) {
+        return
+    }
+
+    try {
+        $raw = Get-Content -LiteralPath $script:DataFilePath -Raw -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return
+        }
+
+        $parsed = $raw | ConvertFrom-Json -Depth 16
+        $dataVersion = 1
+        if ($parsed.PSObject.Properties.Name -contains 'version') {
+            [void][int]::TryParse([string]$parsed.version, [ref]$dataVersion)
+        }
+        $loadedTasks = @()
+
+        if ($parsed.PSObject.Properties.Name -contains 'tasks') {
+            $loadedTasks = @($parsed.tasks)
+        }
+        else {
+            $loadedTasks = @($parsed)
+        }
+
+        $seenIds = @{}
+        foreach ($entry in $loadedTasks) {
+            if ($null -eq $entry) {
+                continue
+            }
+
+            $text = Normalize-TaskText -Text ([string]$entry.text)
+            if ([string]::IsNullOrWhiteSpace($text)) {
+                continue
+            }
+
+            $id = [string]$entry.id
+            if ([string]::IsNullOrWhiteSpace($id) -or $seenIds.ContainsKey($id)) {
+                $id = [guid]::NewGuid().ToString('N')
+            }
+            $seenIds[$id] = $true
+
+            $status = if ([string]$entry.status -eq 'completed') { 'completed' } else { 'active' }
+            $createdAt = if ([string]::IsNullOrWhiteSpace([string]$entry.createdAt)) { Get-IsoUtcNow } else { [string]$entry.createdAt }
+            $updatedAt = if ([string]::IsNullOrWhiteSpace([string]$entry.updatedAt)) { $createdAt } else { [string]$entry.updatedAt }
+
+            $completedAt = $null
+            if ($status -eq 'completed') {
+                $completedAt = if ([string]::IsNullOrWhiteSpace([string]$entry.completedAt)) { $updatedAt } else { [string]$entry.completedAt }
+            }
+
+            $orderValue = 0
+            if ($null -ne $entry.PSObject.Properties['order']) {
+                [void][int]::TryParse([string]$entry.order, [ref]$orderValue)
+            }
+
+            $task = New-TaskObject -Id $id -Text $text -Order $orderValue -Status $status -CreatedAt $createdAt -UpdatedAt $updatedAt -CompletedAt $completedAt
+            [void]$script:AllTasks.Add($task)
+        }
+
+        if ($dataVersion -lt 2) {
+            Convert-ActiveOrderV1ToV2
+        }
+    }
+    catch {
+        $brokenPath = '{0}.broken-{1}' -f $script:DataFilePath, (Get-Date -Format 'yyyyMMddHHmmss')
+        try {
+            Move-Item -LiteralPath $script:DataFilePath -Destination $brokenPath -Force -ErrorAction Stop
+        }
+        catch {
+            # ignore backup failures
+        }
+        $script:AllTasks.Clear()
+    }
+
+    Normalize-ActiveOrder
+}
+
+function Save-TaskStore {
+    $serializedTasks = @(
+        $script:AllTasks | ForEach-Object {
+            [ordered]@{
+                id          = [string]$_.id
+                text        = [string]$_.text
+                order       = [int]$_.order
+                status      = [string]$_.status
+                createdAt   = [string]$_.createdAt
+                updatedAt   = [string]$_.updatedAt
+                completedAt = if ($null -eq $_.completedAt -or [string]$_.completedAt -eq '') { $null } else { [string]$_.completedAt }
+            }
+        }
+    )
+
+    $payload = [ordered]@{
+        version = 2
+        savedAt = Get-IsoUtcNow
+        tasks   = $serializedTasks
+    }
+
+    $json = $payload | ConvertTo-Json -Depth 16
+    $tempPath = '{0}.tmp' -f $script:DataFilePath
+    $backupPath = '{0}.bak' -f $script:DataFilePath
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+    [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
+
+    if (Test-Path -LiteralPath $script:DataFilePath) {
+        try {
+            [System.IO.File]::Replace($tempPath, $script:DataFilePath, $backupPath, $false)
+            if (Test-Path -LiteralPath $backupPath) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch {
+            Move-Item -LiteralPath $tempPath -Destination $script:DataFilePath -Force
+        }
+    }
+    else {
+        Move-Item -LiteralPath $tempPath -Destination $script:DataFilePath -Force
+    }
+}
+
+function Add-Task {
+    param([string]$Text)
+
+    $normalized = Normalize-TaskText -Text $Text
+    if ([string]::IsNullOrWhiteSpace($normalized)) {
+        return $false
+    }
+
+    foreach ($existing in (Get-ActiveTasks)) {
+        $existing.order = [int]$existing.order + 1
+    }
+    $now = Get-IsoUtcNow
+
+    $task = New-TaskObject -Id ([guid]::NewGuid().ToString('N')) -Text $normalized -Order 0 -Status 'active' -CreatedAt $now -UpdatedAt $now -CompletedAt $null
+    [void]$script:AllTasks.Add($task)
+    Normalize-ActiveOrder
+    Save-TaskStore
+    return $true
+}
+
+function Update-TaskText {
+    param(
+        [string]$TaskId,
+        [string]$Text
+    )
+
+    $task = Get-TaskById -TaskId $TaskId
+    if (-not $task) {
+        return $false
+    }
+
+    $normalized = Normalize-TaskText -Text $Text
+    if ([string]::IsNullOrWhiteSpace($normalized)) {
+        return $false
+    }
+
+    $task.text = $normalized
+    $task.updatedAt = Get-IsoUtcNow
+    Save-TaskStore
+    return $true
+}
+
+function Complete-Task {
+    param([string]$TaskId)
+
+    $task = Get-TaskById -TaskId $TaskId
+    if (-not $task -or $task.status -ne 'active') {
+        return
+    }
+
+    $now = Get-IsoUtcNow
+    $task.status = 'completed'
+    $task.completedAt = $now
+    $task.updatedAt = $now
+    Normalize-ActiveOrder
+    Save-TaskStore
+}
+
+function Delete-Task {
+    param([string]$TaskId)
+
+    $task = Get-TaskById -TaskId $TaskId
+    if (-not $task) {
+        return
+    }
+
+    [void]$script:AllTasks.Remove($task)
+    Normalize-ActiveOrder
+    Save-TaskStore
+}
+
+function Set-ActiveOrderFromList {
+    param(
+        [Parameter(Mandatory)]
+        [object[]]$OrderedTasks,
+        [string]$MovedTaskId
+    )
+
+    for ($i = 0; $i -lt $OrderedTasks.Count; $i++) {
+        $OrderedTasks[$i].order = $i
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($MovedTaskId)) {
+        $moved = $OrderedTasks | Where-Object { $_.id -eq $MovedTaskId } | Select-Object -First 1
+        if ($moved) {
+            $moved.updatedAt = Get-IsoUtcNow
+        }
+    }
+
+    Save-TaskStore
+}
+
+function Move-TaskToIndex {
+    param(
+        [string]$SourceTaskId,
+        [int]$TargetIndex
+    )
+
+    if ([string]::IsNullOrWhiteSpace($SourceTaskId)) {
+        return
+    }
+
+    $active = [System.Collections.ArrayList]::new()
+    foreach ($task in (Get-ActiveTasks)) {
+        [void]$active.Add($task)
+    }
+
+    $sourceTask = $active | Where-Object { $_.id -eq $SourceTaskId } | Select-Object -First 1
+    if (-not $sourceTask) {
+        return
+    }
+
+    $sourceIndex = $active.IndexOf($sourceTask)
+    if ($sourceIndex -lt 0) {
+        return
+    }
+
+    if ($TargetIndex -lt 0) {
+        $TargetIndex = 0
+    }
+    if ($TargetIndex -gt $active.Count) {
+        $TargetIndex = $active.Count
+    }
+
+    if ($TargetIndex -gt $sourceIndex) {
+        $TargetIndex--
+    }
+
+    if ($TargetIndex -eq $sourceIndex) {
+        return
+    }
+
+    [void]$active.RemoveAt($sourceIndex)
+    if ($TargetIndex -gt $active.Count) {
+        $TargetIndex = $active.Count
+    }
+    $active.Insert($TargetIndex, $sourceTask)
+    Set-ActiveOrderFromList -OrderedTasks $active.ToArray() -MovedTaskId $SourceTaskId
+}
+
+function Ensure-DropPlaceholder {
+    if ($script:DropPlaceholder) {
+        return
+    }
+
+    $placeholder = [System.Windows.Controls.Border]::new()
+    $placeholder.Height = 4
+    $placeholder.Margin = [System.Windows.Thickness]::new(2, 1, 2, 5)
+    $placeholder.CornerRadius = [System.Windows.CornerRadius]::new(2)
+    $placeholder.Background = [System.Windows.Media.Brushes]::DodgerBlue
+    $script:DropPlaceholder = $placeholder
+}
+
+function Remove-DropPlaceholder {
+    if ($script:TaskListPanel -and $script:DropPlaceholder -and $script:TaskListPanel.Children.Contains($script:DropPlaceholder)) {
+        $script:TaskListPanel.Children.Remove($script:DropPlaceholder)
+    }
+    $script:DropInsertIndex = -1
+}
+
+function Update-DropPlaceholderFromMouseY {
+    param([double]$MouseY)
+
+    if (-not $script:IsExpanded -or -not $script:TaskListPanel) {
+        return
+    }
+
+    Ensure-DropPlaceholder
+
+    if ($script:TaskListPanel.Children.Contains($script:DropPlaceholder)) {
+        $script:TaskListPanel.Children.Remove($script:DropPlaceholder)
+    }
+
+    $rows = @($script:TaskListPanel.Children)
+    $insertIndex = $rows.Count
+
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        $row = $rows[$i]
+        $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
+        $mid = $top + ($row.ActualHeight / 2.0)
+        if ($MouseY -lt $mid) {
+            $insertIndex = $i
+            break
+        }
+    }
+
+    $script:TaskListPanel.Children.Insert($insertIndex, $script:DropPlaceholder)
+    $script:DropInsertIndex = $insertIndex
+}
+
+function Set-WindowPosition {
+    if (-not $script:MainWindow) {
+        return
+    }
+
+    $workArea = [System.Windows.SystemParameters]::WorkArea
+    $margin = 12
+
+    $script:MainWindow.Left = $workArea.Left + $margin
+    $windowHeight = if ($script:MainWindow.ActualHeight -gt 0) { $script:MainWindow.ActualHeight } else { 120 }
+    $script:MainWindow.Top = $workArea.Bottom - $windowHeight - $margin
+}
+
+function Update-CollapsedTaskText {
+    $active = @(Get-ActiveTasks)
+
+    if ($active.Count -eq 0) {
+        $script:CollapsedTaskText.Text = 'No tasks (hover to add)'
+        return
+    }
+
+    $highest = $active[0]
+    $script:CollapsedTaskText.Text = [string]$highest.text
+}
+
+function Enter-EditMode {
+    param(
+        [System.Windows.Controls.TextBlock]$TextBlock,
+        [System.Windows.Controls.TextBox]$TextBox
+    )
+
+    $TextBlock.Visibility = [System.Windows.Visibility]::Collapsed
+    $TextBox.Visibility = [System.Windows.Visibility]::Visible
+    $null = $TextBox.Focus()
+    $TextBox.CaretIndex = $TextBox.Text.Length
+}
+
+function Exit-EditMode {
+    param(
+        [System.Windows.Controls.TextBlock]$TextBlock,
+        [System.Windows.Controls.TextBox]$TextBox
+    )
+
+    $TextBox.Visibility = [System.Windows.Visibility]::Collapsed
+    $TextBlock.Visibility = [System.Windows.Visibility]::Visible
+}
+
+function Commit-TextEdit {
+    param(
+        [System.Windows.Controls.TextBox]$TextBox,
+        [switch]$Cancel
+    )
+
+    $context = $TextBox.Tag
+    if (-not $context) {
+        return
+    }
+
+    $taskId = [string]$context.TaskId
+    $textBlock = [System.Windows.Controls.TextBlock]$context.TextBlock
+    $task = Get-TaskById -TaskId $taskId
+    if (-not $task) {
+        return
+    }
+
+    if ($Cancel) {
+        $TextBox.Text = [string]$task.text
+        $textBlock.Text = [string]$task.text
+        Exit-EditMode -TextBlock $textBlock -TextBox $TextBox
+        return
+    }
+
+    $updated = Update-TaskText -TaskId $taskId -Text $TextBox.Text
+    if ($updated) {
+        $textBlock.Text = Normalize-TaskText -Text $TextBox.Text
+    }
+    else {
+        $TextBox.Text = [string]$task.text
+        $textBlock.Text = [string]$task.text
+    }
+
+    Exit-EditMode -TextBlock $textBlock -TextBox $TextBox
+    Refresh-UI
+}
+
+function Get-DependencyParent {
+    param([System.Windows.DependencyObject]$Node)
+
+    if ($null -eq $Node) {
+        return $null
+    }
+
+    if ($Node -is [System.Windows.Media.Visual] -or $Node -is [System.Windows.Media.Media3D.Visual3D]) {
+        return [System.Windows.Media.VisualTreeHelper]::GetParent($Node)
+    }
+    if ($Node -is [System.Windows.FrameworkContentElement]) {
+        return $Node.Parent
+    }
+    if ($Node -is [System.Windows.FrameworkElement]) {
+        return $Node.Parent
+    }
+
+    return $null
+}
+
+function Test-HasAncestorType {
+    param(
+        [object]$StartNode,
+        [type]$TargetType
+    )
+
+    if ($null -eq $StartNode -or $null -eq $TargetType) {
+        return $false
+    }
+
+    $current = $StartNode -as [System.Windows.DependencyObject]
+    while ($null -ne $current) {
+        if ($TargetType.IsAssignableFrom($current.GetType())) {
+            return $true
+        }
+        $current = Get-DependencyParent -Node $current
+    }
+
+    return $false
+}
+
+function New-TaskRowControl {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Task,
+        [bool]$IsHighestPriority
+    )
+
+    $taskId = [string]$Task.id
+
+    $row = [System.Windows.Controls.Border]::new()
+    $row.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
+    $row.Padding = [System.Windows.Thickness]::new(8)
+    $row.CornerRadius = [System.Windows.CornerRadius]::new(10)
+    $row.BorderThickness = [System.Windows.Thickness]::new(1)
+    $row.Tag = $taskId
+    $row.Cursor = [System.Windows.Input.Cursors]::SizeAll
+    if ($IsHighestPriority) {
+        $row.Background = [System.Windows.Media.Brushes]::WhiteSmoke
+        $row.BorderBrush = [System.Windows.Media.Brushes]::DarkSeaGreen
+    }
+    else {
+        $row.Background = [System.Windows.Media.Brushes]::White
+        $row.BorderBrush = [System.Windows.Media.Brushes]::Gainsboro
+    }
+
+    $dock = [System.Windows.Controls.DockPanel]::new()
+    $dock.LastChildFill = $true
+    $row.Child = $dock
+
+    $row.Add_PreviewMouseLeftButtonDown({
+            param($sender, $eventArgs)
+            $origin = $eventArgs.OriginalSource
+            if (
+                (Test-HasAncestorType -StartNode $origin -TargetType ([System.Windows.Controls.Button])) -or
+                (Test-HasAncestorType -StartNode $origin -TargetType ([System.Windows.Controls.TextBox]))
+            ) {
+                $script:DragStartPoint = $null
+                $script:DragSourceTaskId = $null
+                return
+            }
+
+            $script:DragStartPoint = $eventArgs.GetPosition($script:TaskListPanel)
+            $script:DragSourceTaskId = [string]$sender.Tag
+        })
+
+    $row.Add_PreviewMouseLeftButtonUp({
+            param($sender, $eventArgs)
+            $script:DragStartPoint = $null
+            $script:DragSourceTaskId = $null
+        })
+
+    $row.Add_PreviewMouseMove({
+            param($sender, $eventArgs)
+            if ($eventArgs.LeftButton -ne [System.Windows.Input.MouseButtonState]::Pressed) {
+                return
+            }
+            if ([string]::IsNullOrWhiteSpace($script:DragSourceTaskId) -or -not $script:DragStartPoint) {
+                return
+            }
+            if ([string]$sender.Tag -ne $script:DragSourceTaskId) {
+                return
+            }
+
+            $currentPoint = $eventArgs.GetPosition($script:TaskListPanel)
+            $deltaX = [Math]::Abs($currentPoint.X - $script:DragStartPoint.X)
+            $deltaY = [Math]::Abs($currentPoint.Y - $script:DragStartPoint.Y)
+            if ($deltaX -lt 4 -and $deltaY -lt 4) {
+                return
+            }
+
+            $sourceRow = [System.Windows.Controls.Border]$sender
+            $script:IsDragging = $true
+            $sourceRow.Visibility = [System.Windows.Visibility]::Hidden
+            try {
+                $data = [System.Windows.DataObject]::new('task-id', [string]$script:DragSourceTaskId)
+                $null = [System.Windows.DragDrop]::DoDragDrop($sender, $data, [System.Windows.DragDropEffects]::Move)
+            }
+            finally {
+                $sourceRow.Visibility = [System.Windows.Visibility]::Visible
+                $script:IsDragging = $false
+                $script:DragSourceTaskId = $null
+                $script:DragStartPoint = $null
+                Remove-DropPlaceholder
+                if ($script:IsExpanded -and $script:CardBorder -and -not $script:CardBorder.IsMouseOver) {
+                    Schedule-Collapse
+                }
+            }
+        })
+
+    $actionPanel = [System.Windows.Controls.StackPanel]::new()
+    $actionPanel.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    [System.Windows.Controls.DockPanel]::SetDock($actionPanel, [System.Windows.Controls.Dock]::Right)
+
+    $completeButton = [System.Windows.Controls.Button]::new()
+    $completeButton.Content = 'Done'
+    $completeButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+    $completeButton.Padding = [System.Windows.Thickness]::new(8, 3, 8, 3)
+    $completeButton.FontSize = 11
+    $completeButton.Tag = $taskId
+    $completeButton.Add_Click({
+            param($sender, $eventArgs)
+            Complete-Task -TaskId ([string]$sender.Tag)
+            Refresh-UI
+        })
+
+    $deleteButton = [System.Windows.Controls.Button]::new()
+    $deleteButton.Content = 'Delete'
+    $deleteButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+    $deleteButton.Padding = [System.Windows.Thickness]::new(8, 3, 8, 3)
+    $deleteButton.FontSize = 11
+    $deleteButton.Tag = $taskId
+    $deleteButton.Add_Click({
+            param($sender, $eventArgs)
+            Delete-Task -TaskId ([string]$sender.Tag)
+            Refresh-UI
+        })
+
+    $actionPanel.Children.Add($completeButton) | Out-Null
+    $actionPanel.Children.Add($deleteButton) | Out-Null
+    $dock.Children.Add($actionPanel) | Out-Null
+
+    $textGrid = [System.Windows.Controls.Grid]::new()
+
+    $textBlock = [System.Windows.Controls.TextBlock]::new()
+    $textBlock.Text = [string]$Task.text
+    $textBlock.TextWrapping = [System.Windows.TextWrapping]::Wrap
+    $textBlock.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $textBlock.Margin = [System.Windows.Thickness]::new(0, 0, 4, 0)
+    $textBlock.Cursor = [System.Windows.Input.Cursors]::Arrow
+
+    $textBox = [System.Windows.Controls.TextBox]::new()
+    $textBox.Text = [string]$Task.text
+    $textBox.AcceptsReturn = $true
+    $textBox.TextWrapping = [System.Windows.TextWrapping]::Wrap
+    $textBox.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
+    $textBox.MinHeight = 52
+    $textBox.MaxHeight = 140
+    $textBox.Visibility = [System.Windows.Visibility]::Collapsed
+    $textBox.Tag = [pscustomobject]@{
+        TaskId    = $taskId
+        TextBlock = $textBlock
+    }
+
+    $textBox.Add_KeyDown({
+            param($sender, $eventArgs)
+            $hasCtrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+            if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
+                Commit-TextEdit -TextBox $sender -Cancel
+                $eventArgs.Handled = $true
+                return
+            }
+            if ($eventArgs.Key -eq [System.Windows.Input.Key]::Enter -and $hasCtrl) {
+                Commit-TextEdit -TextBox $sender
+                $eventArgs.Handled = $true
+            }
+        })
+
+    $textBox.Add_LostKeyboardFocus({
+            param($sender, $eventArgs)
+            if ($sender.Visibility -eq [System.Windows.Visibility]::Visible) {
+                Commit-TextEdit -TextBox $sender
+            }
+        })
+
+    $textGrid.Children.Add($textBlock) | Out-Null
+    $textGrid.Children.Add($textBox) | Out-Null
+    $dock.Children.Add($textGrid) | Out-Null
+
+    $editButton = [System.Windows.Controls.Button]::new()
+    $editButton.Content = 'Edit'
+    $editButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+    $editButton.Padding = [System.Windows.Thickness]::new(8, 3, 8, 3)
+    $editButton.FontSize = 11
+    $editButton.Tag = [pscustomobject]@{
+        TextBlock = $textBlock
+        TextBox   = $textBox
+    }
+    $editButton.Add_Click({
+            param($sender, $eventArgs)
+            $context = $sender.Tag
+            Enter-EditMode -TextBlock $context.TextBlock -TextBox $context.TextBox
+            $eventArgs.Handled = $true
+        })
+    $actionPanel.Children.Insert(0, $editButton) | Out-Null
+
+    return $row
+}
+
+function Refresh-UI {
+    Update-CollapsedTaskText
+
+    if ($script:IsExpanded) {
+        $script:TaskListPanel.Children.Clear()
+        $active = @(Get-ActiveTasks)
+
+        if ($active.Count -eq 0) {
+            $emptyState = [System.Windows.Controls.TextBlock]::new()
+            $emptyState.Text = 'No active tasks yet. Add one from the input below.'
+            $emptyState.Margin = [System.Windows.Thickness]::new(4, 2, 4, 8)
+            $emptyState.TextWrapping = [System.Windows.TextWrapping]::Wrap
+            $emptyState.Foreground = [System.Windows.Media.Brushes]::DimGray
+            $script:TaskListPanel.Children.Add($emptyState) | Out-Null
+        }
+        else {
+            for ($i = 0; $i -lt $active.Count; $i++) {
+                $isHighest = $i -eq 0
+                $row = New-TaskRowControl -Task $active[$i] -IsHighestPriority:$isHighest
+                $script:TaskListPanel.Children.Add($row) | Out-Null
+            }
+        }
+    }
+
+    if ($script:MainWindow) {
+        $script:MainWindow.UpdateLayout()
+        Set-WindowPosition
+    }
+}
+
+function Ensure-CollapseTimer {
+    if ($script:CollapseTimer) {
+        return
+    }
+
+    $script:CollapseTimer = [System.Windows.Threading.DispatcherTimer]::new()
+    $script:CollapseTimer.Interval = [TimeSpan]::FromMilliseconds($script:CollapseDelayMs)
+    $script:CollapseTimer.Add_Tick({
+            $script:CollapseTimer.Stop()
+            if (-not $script:IsExpanded) {
+                return
+            }
+            if ($script:IsDragging) {
+                return
+            }
+            if ($script:CardBorder -and $script:CardBorder.IsMouseOver) {
+                return
+            }
+            Set-Expanded -Expanded:$false
+        })
+}
+
+function Cancel-ScheduledCollapse {
+    if ($script:CollapseTimer) {
+        $script:CollapseTimer.Stop()
+    }
+}
+
+function Schedule-Collapse {
+    param([int]$DelayMs = $script:CollapseDelayMs)
+
+    if (-not $script:IsExpanded) {
+        return
+    }
+
+    Ensure-CollapseTimer
+    if ($DelayMs -lt 0) {
+        $DelayMs = 0
+    }
+
+    $script:CollapseTimer.Stop()
+    $script:CollapseTimer.Interval = [TimeSpan]::FromMilliseconds($DelayMs)
+    $script:CollapseTimer.Start()
+}
+
+function Set-Expanded {
+    param([bool]$Expanded)
+
+    if ($script:IsExpanded -eq $Expanded) {
+        return
+    }
+
+    Cancel-ScheduledCollapse
+
+    $script:IsExpanded = $Expanded
+    $script:ExpandedArea.Visibility = if ($Expanded) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+
+    if ($Expanded) {
+        Refresh-UI
+    }
+    else {
+        $script:MainWindow.UpdateLayout()
+        Set-WindowPosition
+    }
+}
+
+function Add-NewTaskFromInput {
+    $text = $script:NewTaskTextBox.Text
+    if (Add-Task -Text $text) {
+        $script:NewTaskTextBox.Text = ''
+        Refresh-UI
+    }
+}
+
+function New-MainWindow {
+    [xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="380"
+        MinWidth="320"
+        MaxWidth="420"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        Topmost="True">
+    <Grid Margin="0">
+        <Border x:Name="CardBorder"
+                Background="#F8FCFF"
+                BorderBrush="#2E000000"
+                BorderThickness="1"
+                CornerRadius="14"
+                Padding="12">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="26" ShadowDepth="3" Opacity="0.28" Color="#000000" />
+            </Border.Effect>
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0">
+                    <TextBlock Text="NOW"
+                               FontSize="10"
+                               FontWeight="SemiBold"
+                               Foreground="#6B7280"
+                               Margin="2,0,0,4" />
+                    <TextBlock x:Name="CollapsedTaskText"
+                               TextWrapping="Wrap"
+                               MaxWidth="336"
+                               FontSize="14"
+                               Foreground="#111827" />
+                </StackPanel>
+
+                <Border x:Name="ExpandedArea"
+                        Grid.Row="1"
+                        Margin="0,10,0,0"
+                        Visibility="Collapsed">
+                    <DockPanel LastChildFill="True">
+                        <Border DockPanel.Dock="Bottom"
+                                Margin="0,10,0,0"
+                                Padding="0,10,0,0"
+                                BorderBrush="#22000000"
+                                BorderThickness="0,1,0,0">
+                            <StackPanel>
+                                <TextBox x:Name="NewTaskTextBox"
+                                         AcceptsReturn="True"
+                                         TextWrapping="Wrap"
+                                         VerticalScrollBarVisibility="Auto"
+                                         MinHeight="60"
+                                         MaxHeight="130"
+                                         FontSize="13"
+                                         Padding="8"
+                                         BorderBrush="#22000000"
+                                         BorderThickness="1" />
+                                <Button x:Name="AddTaskButton"
+                                        Content="Add (Enter)"
+                                        HorizontalAlignment="Right"
+                                        Margin="0,8,0,0"
+                                        Padding="10,4"
+                                        FontSize="12" />
+                            </StackPanel>
+                        </Border>
+
+                        <ScrollViewer x:Name="TaskScrollViewer"
+                                      VerticalScrollBarVisibility="Auto"
+                                      MaxHeight="470">
+                            <StackPanel x:Name="TaskListPanel"
+                                        Background="Transparent" />
+                        </ScrollViewer>
+                    </DockPanel>
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
+'@
+
+    $reader = [System.Xml.XmlNodeReader]::new($xaml)
+    $window = [System.Windows.Markup.XamlReader]::Load($reader)
+
+    $script:MainWindow = $window
+    $script:CardBorder = [System.Windows.Controls.Border]$window.FindName('CardBorder')
+    $script:CollapsedTaskText = [System.Windows.Controls.TextBlock]$window.FindName('CollapsedTaskText')
+    $script:ExpandedArea = [System.Windows.Controls.Border]$window.FindName('ExpandedArea')
+    $script:TaskListPanel = [System.Windows.Controls.StackPanel]$window.FindName('TaskListPanel')
+    $script:TaskScrollViewer = [System.Windows.Controls.ScrollViewer]$window.FindName('TaskScrollViewer')
+    $script:NewTaskTextBox = [System.Windows.Controls.TextBox]$window.FindName('NewTaskTextBox')
+    $script:AddTaskButton = [System.Windows.Controls.Button]$window.FindName('AddTaskButton')
+
+    $window.Add_ContentRendered({
+            Refresh-UI
+            Set-WindowPosition
+        })
+
+    $window.Add_SizeChanged({
+            Set-WindowPosition
+        })
+
+    $window.Add_Deactivated({
+            if ($script:IsExpanded) {
+                Set-Expanded -Expanded:$false
+            }
+        })
+
+    $window.Add_Closing({
+            try {
+                Save-TaskStore
+            }
+            catch {
+                # ignore final save failure
+            }
+        })
+
+    $window.Add_Closed({
+            $script:IsShuttingDown = $true
+            Cancel-ScheduledCollapse
+            if ($script:CollapseTimer) {
+                $script:CollapseTimer = $null
+            }
+            if ($script:NotifyIcon) {
+                $script:NotifyIcon.Visible = $false
+                $script:NotifyIcon.Dispose()
+                $script:NotifyIcon = $null
+            }
+            if ($script:WpfApp) {
+                $script:WpfApp.Shutdown()
+            }
+        })
+
+    $script:CardBorder.Add_MouseEnter({
+            Cancel-ScheduledCollapse
+            Set-Expanded -Expanded:$true
+        })
+
+    $script:CardBorder.Add_MouseLeave({
+            if ($script:IsExpanded -and -not $script:IsDragging) {
+                Schedule-Collapse
+            }
+        })
+
+    $script:AddTaskButton.Add_Click({
+            Add-NewTaskFromInput
+        })
+
+    $script:NewTaskTextBox.Add_PreviewKeyDown({
+            param($sender, $eventArgs)
+            $hasShift = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0
+            if ($eventArgs.Key -eq [System.Windows.Input.Key]::Enter -and -not $hasShift) {
+                Add-NewTaskFromInput
+                $eventArgs.Handled = $true
+                return
+            }
+            if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
+                $sender.Text = ''
+                $eventArgs.Handled = $true
+            }
+        })
+
+    $script:TaskListPanel.AllowDrop = $true
+    $script:TaskListPanel.Add_DragOver({
+            param($sender, $eventArgs)
+            if ($eventArgs.Data.GetDataPresent('task-id')) {
+                $eventArgs.Effects = [System.Windows.DragDropEffects]::Move
+                $position = $eventArgs.GetPosition($script:TaskListPanel)
+                Update-DropPlaceholderFromMouseY -MouseY $position.Y
+            }
+            else {
+                $eventArgs.Effects = [System.Windows.DragDropEffects]::None
+                Remove-DropPlaceholder
+            }
+            $eventArgs.Handled = $true
+        })
+
+    $script:TaskListPanel.Add_DragLeave({
+            param($sender, $eventArgs)
+            $position = $eventArgs.GetPosition($script:TaskListPanel)
+            if ($position.X -lt 0 -or $position.X -gt $script:TaskListPanel.ActualWidth -or $position.Y -lt 0 -or $position.Y -gt $script:TaskListPanel.ActualHeight) {
+                Remove-DropPlaceholder
+            }
+        })
+
+    $script:TaskListPanel.Add_Drop({
+            param($sender, $eventArgs)
+            if (-not $eventArgs.Data.GetDataPresent('task-id')) {
+                Remove-DropPlaceholder
+                return
+            }
+
+            $sourceTaskId = [string]$eventArgs.Data.GetData('task-id')
+            $targetIndex = if ($script:DropInsertIndex -ge 0) { $script:DropInsertIndex } else { @(Get-ActiveTasks).Count }
+            Move-TaskToIndex -SourceTaskId $sourceTaskId -TargetIndex $targetIndex
+            Remove-DropPlaceholder
+            Refresh-UI
+            $eventArgs.Handled = $true
+        })
+
+    return $window
+}
+
+function Initialize-TrayIcon {
+    $script:NotifyIcon = [System.Windows.Forms.NotifyIcon]::new()
+    $script:NotifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+    $script:NotifyIcon.Visible = $true
+    $script:NotifyIcon.Text = 'Task Stack'
+
+    $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $exitItem = $menu.Items.Add('Exit')
+    $exitItem.add_Click({
+            if ($script:MainWindow -and -not $script:IsShuttingDown) {
+                $script:IsShuttingDown = $true
+                $script:MainWindow.Close()
+            }
+        })
+
+    $script:NotifyIcon.ContextMenuStrip = $menu
+
+    $script:NotifyIcon.add_DoubleClick({
+            if ($script:MainWindow) {
+                $script:MainWindow.Activate() | Out-Null
+                Set-Expanded -Expanded:$true
+            }
+        })
+}
+
+function Test-UiBuild {
+    $window = New-MainWindow
+    $window.Close()
+    $script:MainWindow = $null
+}
+
+try {
+    if (-not (Enter-SingleInstance)) {
+        return
+    }
+
+    Initialize-TaskStore
+
+    if ($ValidateOnly) {
+        Test-UiBuild
+        Write-Output 'Validation passed.'
+        return
+    }
+
+    $window = New-MainWindow
+    Initialize-TrayIcon
+
+    $script:WpfApp = [System.Windows.Application]::new()
+    $script:WpfApp.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
+    $null = $script:WpfApp.Run($window)
+}
+catch {
+    [System.Windows.Forms.MessageBox]::Show(
+        "Failed to start.`n$($_.Exception.Message)",
+        'Task Stack',
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+}
+finally {
+    Cancel-ScheduledCollapse
+    if ($script:NotifyIcon) {
+        $script:NotifyIcon.Visible = $false
+        $script:NotifyIcon.Dispose()
+        $script:NotifyIcon = $null
+    }
+    Exit-SingleInstance
+}
