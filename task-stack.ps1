@@ -1022,7 +1022,7 @@ function New-MainWindow {
         Topmost="True">
     <Grid Margin="0">
         <Border x:Name="CardBorder"
-                Background="#F8FCFF"
+                Background="#80F8FCFF"
                 BorderBrush="#2E000000"
                 BorderThickness="1"
                 CornerRadius="14"
@@ -1037,11 +1037,6 @@ function New-MainWindow {
                 </Grid.RowDefinitions>
 
                 <StackPanel Grid.Row="0">
-                    <TextBlock Text="NOW"
-                               FontSize="10"
-                               FontWeight="SemiBold"
-                               Foreground="#6B7280"
-                               Margin="2,0,0,4" />
                     <TextBlock x:Name="CollapsedTaskText"
                                TextWrapping="Wrap"
                                MaxWidth="336"
