@@ -35,7 +35,7 @@ $script:IsDragging = $false
 $script:DragStartPoint = $null
 $script:DragSourceTaskId = $null
 $script:DropInsertIndex = -1
-$script:CollapseDelayMs = 80
+$script:CollapseDelayMs = 160
 $script:CollapseTimer = $null
 
 $script:NotifyIcon = $null
@@ -150,30 +150,40 @@ function Convert-ActiveOrderV1ToV2 {
     }
 }
 
-function Initialize-TaskStore {
-    if (-not (Test-Path -LiteralPath $script:DataFilePath)) {
-        return
+function Try-LoadTaskStoreFromPath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) {
+        return $false
     }
 
     try {
-        $raw = Get-Content -LiteralPath $script:DataFilePath -Raw -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace($raw)) {
-            return
+            return $false
         }
 
-        $parsed = $raw | ConvertFrom-Json -Depth 16
+        $convertFromJson = Get-Command -Name ConvertFrom-Json -ErrorAction Stop
+        if ($convertFromJson.Parameters.ContainsKey('Depth')) {
+            $parsed = $raw | ConvertFrom-Json -Depth 16
+        }
+        else {
+            $parsed = $raw | ConvertFrom-Json
+        }
         $dataVersion = 1
         if ($parsed.PSObject.Properties.Name -contains 'version') {
             [void][int]::TryParse([string]$parsed.version, [ref]$dataVersion)
         }
-        $loadedTasks = @()
 
+        $loadedTasks = @()
         if ($parsed.PSObject.Properties.Name -contains 'tasks') {
             $loadedTasks = @($parsed.tasks)
         }
         else {
             $loadedTasks = @($parsed)
         }
+
+        $script:AllTasks.Clear()
 
         $seenIds = @{}
         foreach ($entry in $loadedTasks) {
@@ -213,19 +223,38 @@ function Initialize-TaskStore {
         if ($dataVersion -lt 2) {
             Convert-ActiveOrderV1ToV2
         }
+
+        Normalize-ActiveOrder
+        return $true
     }
     catch {
-        $brokenPath = '{0}.broken-{1}' -f $script:DataFilePath, (Get-Date -Format 'yyyyMMddHHmmss')
-        try {
-            Move-Item -LiteralPath $script:DataFilePath -Destination $brokenPath -Force -ErrorAction Stop
+        return $false
+    }
+}
+
+function Initialize-TaskStore {
+    # Requirement: if tasks.json exists, always reference it for startup state.
+    if (Test-Path -LiteralPath $script:DataFilePath) {
+        if (Try-LoadTaskStoreFromPath -Path $script:DataFilePath) {
+            return
         }
-        catch {
-            # ignore backup failures
-        }
+
+        # Keep canonical file untouched; start empty if unreadable.
         $script:AllTasks.Clear()
+        return
     }
 
-    Normalize-ActiveOrder
+    # Fallback recovery only when canonical tasks.json is missing.
+    $latestBroken = Get-ChildItem -Path $script:AppRoot -File -Filter 'tasks.json.broken-*' -ErrorAction SilentlyContinue |
+    Sort-Object -Property LastWriteTime -Descending |
+    Select-Object -First 1
+
+    if ($latestBroken -and (Try-LoadTaskStoreFromPath -Path $latestBroken.FullName)) {
+        Save-TaskStore
+        return
+    }
+
+    $script:AllTasks.Clear()
 }
 
 function Save-TaskStore {
@@ -655,6 +684,23 @@ function Test-HasAncestorType {
     return $false
 }
 
+function Test-IsTextInputActive {
+    if (-not $script:MainWindow) {
+        return $false
+    }
+
+    $focused = [System.Windows.Input.Keyboard]::FocusedElement
+    if ($null -eq $focused) {
+        return $false
+    }
+
+    if ($focused -is [System.Windows.Controls.TextBox]) {
+        return $true
+    }
+
+    return (Test-HasAncestorType -StartNode $focused -TargetType ([System.Windows.Controls.TextBox]))
+}
+
 function New-TaskRowControl {
     param(
         [Parameter(Mandatory)]
@@ -886,8 +932,8 @@ function Ensure-CollapseTimer {
     $script:CollapseTimer = [System.Windows.Threading.DispatcherTimer]::new()
     $script:CollapseTimer.Interval = [TimeSpan]::FromMilliseconds($script:CollapseDelayMs)
     $script:CollapseTimer.Add_Tick({
-            $script:CollapseTimer.Stop()
             if (-not $script:IsExpanded) {
+                $script:CollapseTimer.Stop()
                 return
             }
             if ($script:IsDragging) {
@@ -896,6 +942,10 @@ function Ensure-CollapseTimer {
             if ($script:CardBorder -and $script:CardBorder.IsMouseOver) {
                 return
             }
+            if (Test-IsTextInputActive) {
+                return
+            }
+            $script:CollapseTimer.Stop()
             Set-Expanded -Expanded:$false
         })
 }
