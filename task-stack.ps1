@@ -426,6 +426,40 @@ function Ensure-DropPlaceholder {
     $script:DropPlaceholder = $placeholder
 }
 
+function Get-VisibleTaskRows {
+    if (-not $script:TaskListPanel) {
+        return @()
+    }
+
+    return @(
+        $script:TaskListPanel.Children |
+        Where-Object {
+            $_ -ne $script:DropPlaceholder -and
+            $_ -is [System.Windows.Controls.Border] -and
+            $_.Visibility -eq [System.Windows.Visibility]::Visible
+        }
+    )
+}
+
+function Get-ActiveTaskIndex {
+    param(
+        [string]$TaskId,
+        [object[]]$ActiveTasks
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TaskId)) {
+        return -1
+    }
+
+    for ($i = 0; $i -lt $ActiveTasks.Count; $i++) {
+        if ([string]$ActiveTasks[$i].id -eq $TaskId) {
+            return $i
+        }
+    }
+
+    return -1
+}
+
 function Remove-DropPlaceholder {
     if ($script:TaskListPanel -and $script:DropPlaceholder -and $script:TaskListPanel.Children.Contains($script:DropPlaceholder)) {
         $script:TaskListPanel.Children.Remove($script:DropPlaceholder)
@@ -446,21 +480,37 @@ function Update-DropPlaceholderFromMouseY {
         $script:TaskListPanel.Children.Remove($script:DropPlaceholder)
     }
 
-    $rows = @($script:TaskListPanel.Children)
-    $insertIndex = $rows.Count
+    $active = @(Get-ActiveTasks)
+    $rows = @(Get-VisibleTaskRows)
+    $insertBeforeRow = $null
 
-    for ($i = 0; $i -lt $rows.Count; $i++) {
-        $row = $rows[$i]
+    foreach ($row in $rows) {
         $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
         $mid = $top + ($row.ActualHeight / 2.0)
         if ($MouseY -lt $mid) {
-            $insertIndex = $i
+            $insertBeforeRow = $row
             break
         }
     }
 
-    $script:TaskListPanel.Children.Insert($insertIndex, $script:DropPlaceholder)
-    $script:DropInsertIndex = $insertIndex
+    if ($insertBeforeRow) {
+        $uiInsertIndex = $script:TaskListPanel.Children.IndexOf($insertBeforeRow)
+        if ($uiInsertIndex -lt 0) {
+            $uiInsertIndex = $script:TaskListPanel.Children.Count
+        }
+        $script:TaskListPanel.Children.Insert($uiInsertIndex, $script:DropPlaceholder)
+
+        $beforeTaskId = [string]$insertBeforeRow.Tag
+        $dataInsertIndex = Get-ActiveTaskIndex -TaskId $beforeTaskId -ActiveTasks $active
+        if ($dataInsertIndex -lt 0) {
+            $dataInsertIndex = $active.Count
+        }
+        $script:DropInsertIndex = $dataInsertIndex
+    }
+    else {
+        $script:TaskListPanel.Children.Add($script:DropPlaceholder) | Out-Null
+        $script:DropInsertIndex = $active.Count
+    }
 }
 
 function Set-WindowPosition {
@@ -661,7 +711,7 @@ function New-TaskRowControl {
 
             $sourceRow = [System.Windows.Controls.Border]$sender
             $script:IsDragging = $true
-            $sourceRow.Visibility = [System.Windows.Visibility]::Hidden
+            $sourceRow.Visibility = [System.Windows.Visibility]::Collapsed
             try {
                 $data = [System.Windows.DataObject]::new('task-id', [string]$script:DragSourceTaskId)
                 $null = [System.Windows.DragDrop]::DoDragDrop($sender, $data, [System.Windows.DragDropEffects]::Move)
