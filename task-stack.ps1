@@ -34,7 +34,6 @@ $script:IsExpanded = $false
 $script:IsDragging = $false
 $script:DragStartPoint = $null
 $script:DragSourceTaskId = $null
-$script:DropPlaceholder = $null
 $script:DropInsertIndex = -1
 $script:CollapseDelayMs = 80
 $script:CollapseTimer = $null
@@ -393,12 +392,8 @@ function Move-TaskToIndex {
     if ($TargetIndex -lt 0) {
         $TargetIndex = 0
     }
-    if ($TargetIndex -gt $active.Count) {
-        $TargetIndex = $active.Count
-    }
-
-    if ($TargetIndex -gt $sourceIndex) {
-        $TargetIndex--
+    if ($TargetIndex -gt ($active.Count - 1)) {
+        $TargetIndex = $active.Count - 1
     }
 
     if ($TargetIndex -eq $sourceIndex) {
@@ -413,19 +408,6 @@ function Move-TaskToIndex {
     Set-ActiveOrderFromList -OrderedTasks $active.ToArray() -MovedTaskId $SourceTaskId
 }
 
-function Ensure-DropPlaceholder {
-    if ($script:DropPlaceholder) {
-        return
-    }
-
-    $placeholder = [System.Windows.Controls.Border]::new()
-    $placeholder.Height = 4
-    $placeholder.Margin = [System.Windows.Thickness]::new(2, 1, 2, 5)
-    $placeholder.CornerRadius = [System.Windows.CornerRadius]::new(2)
-    $placeholder.Background = [System.Windows.Media.Brushes]::DodgerBlue
-    $script:DropPlaceholder = $placeholder
-}
-
 function Get-VisibleTaskRows {
     if (-not $script:TaskListPanel) {
         return @()
@@ -434,83 +416,117 @@ function Get-VisibleTaskRows {
     return @(
         $script:TaskListPanel.Children |
         Where-Object {
-            $_ -ne $script:DropPlaceholder -and
             $_ -is [System.Windows.Controls.Border] -and
             $_.Visibility -eq [System.Windows.Visibility]::Visible
         }
     )
 }
 
-function Get-ActiveTaskIndex {
-    param(
-        [string]$TaskId,
-        [object[]]$ActiveTasks
-    )
+function Get-TaskRowById {
+    param([string]$TaskId)
 
     if ([string]::IsNullOrWhiteSpace($TaskId)) {
-        return -1
+        return $null
     }
 
-    for ($i = 0; $i -lt $ActiveTasks.Count; $i++) {
-        if ([string]$ActiveTasks[$i].id -eq $TaskId) {
-            return $i
+    foreach ($row in (Get-VisibleTaskRows)) {
+        if ([string]$row.Tag -eq $TaskId) {
+            return $row
         }
     }
 
-    return -1
+    return $null
 }
 
-function Remove-DropPlaceholder {
-    if ($script:TaskListPanel -and $script:DropPlaceholder -and $script:TaskListPanel.Children.Contains($script:DropPlaceholder)) {
-        $script:TaskListPanel.Children.Remove($script:DropPlaceholder)
-    }
-    $script:DropInsertIndex = -1
-}
-
-function Update-DropPlaceholderFromMouseY {
+function Get-ClosestInsertIndexFromMouseY {
     param([double]$MouseY)
 
     if (-not $script:IsExpanded -or -not $script:TaskListPanel) {
+        return 0
+    }
+
+    $script:TaskListPanel.UpdateLayout()
+
+    $rows = @(
+        Get-VisibleTaskRows |
+        Where-Object { [string]$_.Tag -ne [string]$script:DragSourceTaskId }
+    )
+
+    if ($rows.Count -eq 0) {
+        return 0
+    }
+
+    $bestDistance = [double]::PositiveInfinity
+    $bestInsertIndex = 0
+
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        $row = $rows[$i]
+        $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
+        $bottom = $top + $row.ActualHeight
+
+        $topDistance = [Math]::Abs($MouseY - $top)
+        if ($topDistance -lt $bestDistance -or ($topDistance -eq $bestDistance -and $i -lt $bestInsertIndex)) {
+            $bestDistance = $topDistance
+            $bestInsertIndex = $i
+        }
+
+        $bottomInsertIndex = $i + 1
+        $bottomDistance = [Math]::Abs($MouseY - $bottom)
+        if ($bottomDistance -lt $bestDistance -or ($bottomDistance -eq $bestDistance -and $bottomInsertIndex -lt $bestInsertIndex)) {
+            $bestDistance = $bottomDistance
+            $bestInsertIndex = $bottomInsertIndex
+        }
+    }
+
+    return $bestInsertIndex
+}
+
+function Update-DragPreviewFromMouseY {
+    param([double]$MouseY)
+
+    if (-not $script:IsDragging -or -not $script:TaskListPanel) {
         return
     }
 
-    Ensure-DropPlaceholder
-
-    if ($script:TaskListPanel.Children.Contains($script:DropPlaceholder)) {
-        $script:TaskListPanel.Children.Remove($script:DropPlaceholder)
+    $sourceRow = Get-TaskRowById -TaskId $script:DragSourceTaskId
+    if (-not $sourceRow) {
+        return
     }
 
-    $active = @(Get-ActiveTasks)
-    $rows = @(Get-VisibleTaskRows)
-    $insertBeforeRow = $null
+    $rowsWithoutSource = @(
+        Get-VisibleTaskRows |
+        Where-Object { $_ -ne $sourceRow }
+    )
 
-    foreach ($row in $rows) {
-        $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
-        $mid = $top + ($row.ActualHeight / 2.0)
-        if ($MouseY -lt $mid) {
-            $insertBeforeRow = $row
-            break
-        }
+    $insertIndex = Get-ClosestInsertIndexFromMouseY -MouseY $MouseY
+    if ($insertIndex -lt 0) {
+        $insertIndex = 0
+    }
+    if ($insertIndex -gt $rowsWithoutSource.Count) {
+        $insertIndex = $rowsWithoutSource.Count
     }
 
-    if ($insertBeforeRow) {
-        $uiInsertIndex = $script:TaskListPanel.Children.IndexOf($insertBeforeRow)
-        if ($uiInsertIndex -lt 0) {
-            $uiInsertIndex = $script:TaskListPanel.Children.Count
-        }
-        $script:TaskListPanel.Children.Insert($uiInsertIndex, $script:DropPlaceholder)
+    [void]$script:TaskListPanel.Children.Remove($sourceRow)
 
-        $beforeTaskId = [string]$insertBeforeRow.Tag
-        $dataInsertIndex = Get-ActiveTaskIndex -TaskId $beforeTaskId -ActiveTasks $active
-        if ($dataInsertIndex -lt 0) {
-            $dataInsertIndex = $active.Count
-        }
-        $script:DropInsertIndex = $dataInsertIndex
+    if ($rowsWithoutSource.Count -eq 0 -or $insertIndex -ge $rowsWithoutSource.Count) {
+        $script:TaskListPanel.Children.Add($sourceRow) | Out-Null
     }
     else {
-        $script:TaskListPanel.Children.Add($script:DropPlaceholder) | Out-Null
-        $script:DropInsertIndex = $active.Count
+        $beforeRow = $rowsWithoutSource[$insertIndex]
+        $uiIndex = $script:TaskListPanel.Children.IndexOf($beforeRow)
+        if ($uiIndex -lt 0) {
+            $script:TaskListPanel.Children.Add($sourceRow) | Out-Null
+        }
+        else {
+            $script:TaskListPanel.Children.Insert($uiIndex, $sourceRow)
+        }
     }
+
+    $script:DropInsertIndex = $insertIndex
+}
+
+function Reset-DragPreviewState {
+    $script:DropInsertIndex = -1
 }
 
 function Set-WindowPosition {
@@ -711,17 +727,19 @@ function New-TaskRowControl {
 
             $sourceRow = [System.Windows.Controls.Border]$sender
             $script:IsDragging = $true
-            $sourceRow.Visibility = [System.Windows.Visibility]::Collapsed
+            $sourceRow.Opacity = 0.75
+            Update-DragPreviewFromMouseY -MouseY $currentPoint.Y
             try {
                 $data = [System.Windows.DataObject]::new('task-id', [string]$script:DragSourceTaskId)
                 $null = [System.Windows.DragDrop]::DoDragDrop($sender, $data, [System.Windows.DragDropEffects]::Move)
             }
             finally {
-                $sourceRow.Visibility = [System.Windows.Visibility]::Visible
+                $sourceRow.Opacity = 1.0
                 $script:IsDragging = $false
                 $script:DragSourceTaskId = $null
                 $script:DragStartPoint = $null
-                Remove-DropPlaceholder
+                Reset-DragPreviewState
+                Refresh-UI
                 if ($script:IsExpanded -and $script:CardBorder -and -not $script:CardBorder.IsMouseOver) {
                     Schedule-Collapse
                 }
@@ -829,6 +847,9 @@ function New-TaskRowControl {
 
 function Refresh-UI {
     Update-CollapsedTaskText
+    if (-not $script:IsDragging) {
+        Reset-DragPreviewState
+    }
 
     if ($script:IsExpanded) {
         $script:TaskListPanel.Children.Clear()
@@ -910,6 +931,10 @@ function Set-Expanded {
     }
 
     Cancel-ScheduledCollapse
+
+    if (-not $Expanded) {
+        Reset-DragPreviewState
+    }
 
     $script:IsExpanded = $Expanded
     $script:ExpandedArea.Visibility = if ($Expanded) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
@@ -1057,6 +1082,7 @@ function New-MainWindow {
     $window.Add_Closed({
             $script:IsShuttingDown = $true
             Cancel-ScheduledCollapse
+            Reset-DragPreviewState
             if ($script:CollapseTimer) {
                 $script:CollapseTimer = $null
             }
@@ -1105,34 +1131,26 @@ function New-MainWindow {
             if ($eventArgs.Data.GetDataPresent('task-id')) {
                 $eventArgs.Effects = [System.Windows.DragDropEffects]::Move
                 $position = $eventArgs.GetPosition($script:TaskListPanel)
-                Update-DropPlaceholderFromMouseY -MouseY $position.Y
+                Update-DragPreviewFromMouseY -MouseY $position.Y
             }
             else {
                 $eventArgs.Effects = [System.Windows.DragDropEffects]::None
-                Remove-DropPlaceholder
+                Reset-DragPreviewState
             }
             $eventArgs.Handled = $true
-        })
-
-    $script:TaskListPanel.Add_DragLeave({
-            param($sender, $eventArgs)
-            $position = $eventArgs.GetPosition($script:TaskListPanel)
-            if ($position.X -lt 0 -or $position.X -gt $script:TaskListPanel.ActualWidth -or $position.Y -lt 0 -or $position.Y -gt $script:TaskListPanel.ActualHeight) {
-                Remove-DropPlaceholder
-            }
         })
 
     $script:TaskListPanel.Add_Drop({
             param($sender, $eventArgs)
             if (-not $eventArgs.Data.GetDataPresent('task-id')) {
-                Remove-DropPlaceholder
+                Reset-DragPreviewState
                 return
             }
 
             $sourceTaskId = [string]$eventArgs.Data.GetData('task-id')
-            $targetIndex = if ($script:DropInsertIndex -ge 0) { $script:DropInsertIndex } else { @(Get-ActiveTasks).Count }
+            $targetIndex = if ($script:DropInsertIndex -ge 0) { $script:DropInsertIndex } else { Get-ClosestInsertIndexFromMouseY -MouseY ($eventArgs.GetPosition($script:TaskListPanel).Y) }
             Move-TaskToIndex -SourceTaskId $sourceTaskId -TargetIndex $targetIndex
-            Remove-DropPlaceholder
+            Reset-DragPreviewState
             Refresh-UI
             $eventArgs.Handled = $true
         })
@@ -1201,6 +1219,7 @@ catch {
 }
 finally {
     Cancel-ScheduledCollapse
+    Reset-DragPreviewState
     if ($script:NotifyIcon) {
         $script:NotifyIcon.Visible = $false
         $script:NotifyIcon.Dispose()
