@@ -44,6 +44,8 @@ $script:DragSourceTaskId = $null
 $script:DropInsertIndex = -1
 $script:TaskRowGap = 4
 $script:TaskRowPadding = [System.Windows.Thickness]::new(8, 5, 8, 5)
+$script:CardPaddingExpanded = [System.Windows.Thickness]::new(10, 8, 10, 8)
+$script:CardPaddingCollapsed = [System.Windows.Thickness]::new(8, 6, 8, 6)
 $script:ExpandedTopGap = 6
 $script:AddActionTopGap = 6
 $script:CollapsedTextLeftOffset = -2
@@ -1118,6 +1120,9 @@ function Set-Expanded {
     }
 
     $script:IsExpanded = $Expanded
+    if ($script:CardBorder) {
+        $script:CardBorder.Padding = if ($Expanded) { $script:CardPaddingExpanded } else { $script:CardPaddingCollapsed }
+    }
     if ($script:CollapsedTaskText) {
         $script:CollapsedTaskText.Visibility = if ($Expanded) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
     }
@@ -1348,6 +1353,9 @@ function New-MainWindow {
 
     $script:MainWindow = $window
     $script:CardBorder = [System.Windows.Controls.Border]$window.FindName('CardBorder')
+    if ($script:CardBorder) {
+        $script:CardBorder.Padding = $script:CardPaddingCollapsed
+    }
     $script:CollapsedTaskText = [System.Windows.Controls.TextBlock]$window.FindName('CollapsedTaskText')
     $script:ExpandedArea = [System.Windows.Controls.Border]$window.FindName('ExpandedArea')
     $script:TaskListPanel = [System.Windows.Controls.StackPanel]$window.FindName('TaskListPanel')
