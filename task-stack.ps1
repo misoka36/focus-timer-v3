@@ -44,6 +44,9 @@ $script:DragSourceTaskId = $null
 $script:DropInsertIndex = -1
 $script:TaskRowGap = 4
 $script:TaskRowPadding = [System.Windows.Thickness]::new(8, 5, 8, 5)
+$script:ExpandedTopGap = 6
+$script:AddActionTopGap = 6
+$script:CollapsedTextLeftOffset = -2
 $script:CollapseDelayMs = 160
 $script:CollapseTimer = $null
 
@@ -1336,8 +1339,14 @@ function New-MainWindow {
     $script:NewTaskTextBox = [System.Windows.Controls.TextBox]$window.FindName('NewTaskTextBox')
     $script:AddTaskButton = [System.Windows.Controls.Button]$window.FindName('AddTaskButton')
     $script:AddTaskButtonCard = [System.Windows.Controls.Border]$window.FindName('AddTaskButtonCard')
+    if ($script:CollapsedTaskText) {
+        $script:CollapsedTaskText.Margin = [System.Windows.Thickness]::new($script:CollapsedTextLeftOffset, 0, 0, 0)
+    }
+    if ($script:ExpandedArea) {
+        $script:ExpandedArea.Margin = [System.Windows.Thickness]::new(0, $script:ExpandedTopGap, 0, 0)
+    }
     if ($script:AddActionRow) {
-        $script:AddActionRow.Margin = [System.Windows.Thickness]::new(0, 0, 0, $script:TaskRowGap)
+        $script:AddActionRow.Margin = [System.Windows.Thickness]::new(0, $script:AddActionTopGap, 0, $script:TaskRowGap)
     }
     if ($script:AddTaskButtonCard) {
         $script:AddTaskButtonCard.Padding = $script:TaskRowPadding
