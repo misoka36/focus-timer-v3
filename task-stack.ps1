@@ -37,6 +37,8 @@ $script:IsDragging = $false
 $script:DragStartPoint = $null
 $script:DragSourceTaskId = $null
 $script:DropInsertIndex = -1
+$script:TaskRowGap = 4
+$script:TaskRowPadding = [System.Windows.Thickness]::new(8, 5, 8, 5)
 $script:CollapseDelayMs = 160
 $script:CollapseTimer = $null
 
@@ -724,8 +726,8 @@ function New-TaskRowControl {
     $taskId = [string]$Task.id
 
     $row = [System.Windows.Controls.Border]::new()
-    $row.Margin = [System.Windows.Thickness]::new(0, 0, 0, 6)
-    $row.Padding = [System.Windows.Thickness]::new(8)
+    $row.Margin = [System.Windows.Thickness]::new(0, 0, 0, $script:TaskRowGap)
+    $row.Padding = $script:TaskRowPadding
     $row.CornerRadius = [System.Windows.CornerRadius]::new(10)
     $row.BorderThickness = [System.Windows.Thickness]::new(1)
     $row.Tag = $taskId
@@ -812,7 +814,7 @@ function New-TaskRowControl {
     $completeButton = [System.Windows.Controls.Button]::new()
     $completeButton.Content = 'Done'
     $completeButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
-    $completeButton.Padding = [System.Windows.Thickness]::new(8, 3, 8, 3)
+    $completeButton.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
     $completeButton.FontSize = 11
     $completeButton.Tag = $taskId
     $completeButton.Add_Click({
@@ -824,7 +826,7 @@ function New-TaskRowControl {
     $deleteButton = [System.Windows.Controls.Button]::new()
     $deleteButton.Content = 'Delete'
     $deleteButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
-    $deleteButton.Padding = [System.Windows.Thickness]::new(8, 3, 8, 3)
+    $deleteButton.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
     $deleteButton.FontSize = 11
     $deleteButton.Tag = $taskId
     $deleteButton.Add_Click({
@@ -889,7 +891,7 @@ function New-TaskRowControl {
     $editButton = [System.Windows.Controls.Button]::new()
     $editButton.Content = 'Edit'
     $editButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
-    $editButton.Padding = [System.Windows.Thickness]::new(8, 3, 8, 3)
+    $editButton.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
     $editButton.FontSize = 11
     $editButton.Tag = [pscustomobject]@{
         TextBlock = $textBlock
@@ -1102,7 +1104,7 @@ function New-MainWindow {
                 BorderBrush="#2E000000"
                 BorderThickness="1"
                 CornerRadius="14"
-                Padding="12">
+                Padding="10,8,10,8">
             <Border.Effect>
                 <DropShadowEffect BlurRadius="26" ShadowDepth="3" Opacity="0.28" Color="#000000" />
             </Border.Effect>
@@ -1126,14 +1128,13 @@ function New-MainWindow {
                         Visibility="Collapsed">
                     <DockPanel LastChildFill="True">
                         <StackPanel DockPanel.Dock="Bottom"
-                                    Margin="0,8,0,0">
+                                    Margin="0,0,0,0">
                             <Border x:Name="AddTaskButtonCard"
                                     CornerRadius="10"
                                     BorderThickness="1"
                                     BorderBrush="#DCDCDC"
                                     Background="Transparent">
                                 <Button x:Name="AddTaskButton"
-                                        Height="40"
                                         HorizontalAlignment="Stretch"
                                         HorizontalContentAlignment="Center"
                                         VerticalContentAlignment="Center"
@@ -1213,6 +1214,10 @@ function New-MainWindow {
     $script:NewTaskTextBox = [System.Windows.Controls.TextBox]$window.FindName('NewTaskTextBox')
     $script:AddTaskButton = [System.Windows.Controls.Button]$window.FindName('AddTaskButton')
     $script:AddTaskButtonCard = [System.Windows.Controls.Border]$window.FindName('AddTaskButtonCard')
+    if ($script:AddTaskButtonCard) {
+        $script:AddTaskButtonCard.Padding = $script:TaskRowPadding
+        $script:AddTaskButtonCard.Margin = [System.Windows.Thickness]::new(0, 0, 0, $script:TaskRowGap)
+    }
 
     $window.Add_ContentRendered({
             Refresh-UI
