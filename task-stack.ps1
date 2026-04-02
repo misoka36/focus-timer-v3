@@ -162,6 +162,25 @@ function Convert-ActiveOrderV1ToV2 {
     }
 }
 
+function Read-JsonFileText {
+    param([string]$Path)
+
+    $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
+    try {
+        $reader = [System.IO.StreamReader]::new($Path, $utf8Strict, $true)
+        try {
+            return $reader.ReadToEnd()
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    catch [System.Text.DecoderFallbackException] {
+        # Backward compatibility for legacy ANSI-saved files.
+        return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::Default)
+    }
+}
+
 function Try-LoadTaskStoreFromPath {
     param([string]$Path)
 
@@ -170,7 +189,7 @@ function Try-LoadTaskStoreFromPath {
     }
 
     try {
-        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $raw = Read-JsonFileText -Path $Path
         if ([string]::IsNullOrWhiteSpace($raw)) {
             return $false
         }
