@@ -480,38 +480,58 @@ function Get-ClosestInsertIndexFromMouseY {
 
     $script:TaskListPanel.UpdateLayout()
 
-    $rows = @(
-        Get-VisibleTaskRows |
-        Where-Object { [string]$_.Tag -ne [string]$script:DragSourceTaskId }
-    )
-
-    if ($rows.Count -eq 0) {
+    $rowsAll = @(Get-VisibleTaskRows)
+    if ($rowsAll.Count -eq 0) {
         return 0
     }
 
-    $bestDistance = [double]::PositiveInfinity
-    $bestInsertIndex = 0
-
-    for ($i = 0; $i -lt $rows.Count; $i++) {
-        $row = $rows[$i]
-        $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
-        $bottom = $top + $row.ActualHeight
-
-        $topDistance = [Math]::Abs($MouseY - $top)
-        if ($topDistance -lt $bestDistance -or ($topDistance -eq $bestDistance -and $i -lt $bestInsertIndex)) {
-            $bestDistance = $topDistance
-            $bestInsertIndex = $i
-        }
-
-        $bottomInsertIndex = $i + 1
-        $bottomDistance = [Math]::Abs($MouseY - $bottom)
-        if ($bottomDistance -lt $bestDistance -or ($bottomDistance -eq $bestDistance -and $bottomInsertIndex -lt $bestInsertIndex)) {
-            $bestDistance = $bottomDistance
-            $bestInsertIndex = $bottomInsertIndex
+    $sourceIndexAll = -1
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:DragSourceTaskId)) {
+        for ($i = 0; $i -lt $rowsAll.Count; $i++) {
+            if ([string]$rowsAll[$i].Tag -eq [string]$script:DragSourceTaskId) {
+                $sourceIndexAll = $i
+                break
+            }
         }
     }
 
-    return $bestInsertIndex
+    $rowsWithoutSource = @(
+        $rowsAll |
+        Where-Object { [string]$_.Tag -ne [string]$script:DragSourceTaskId }
+    )
+    if ($rowsWithoutSource.Count -eq 0) {
+        return 0
+    }
+
+    # Inside a card: switch immediately.
+    for ($i = 0; $i -lt $rowsAll.Count; $i++) {
+        if ($i -eq $sourceIndexAll) {
+            continue
+        }
+
+        $row = $rowsAll[$i]
+        $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
+        $bottom = $top + $row.ActualHeight
+
+        if ($MouseY -ge $top -and $MouseY -le $bottom) {
+            # Relative index in rows-without-source:
+            # - hovered row above source  => insert before hovered
+            # - hovered row below source  => insert after hovered
+            # both resolve to $i when source is removed from the list.
+            return $i
+        }
+    }
+
+    # Between cards / outside range.
+    for ($i = 0; $i -lt $rowsWithoutSource.Count; $i++) {
+        $row = $rowsWithoutSource[$i]
+        $top = $row.TranslatePoint([System.Windows.Point]::new(0, 0), $script:TaskListPanel).Y
+        if ($MouseY -lt $top) {
+            return $i
+        }
+    }
+
+    return $rowsWithoutSource.Count
 }
 
 function Update-DragPreviewFromMouseY {
