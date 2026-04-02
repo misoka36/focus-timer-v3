@@ -1204,7 +1204,7 @@ function New-MainWindow {
         Topmost="True">
     <Grid Margin="0">
         <Border x:Name="CardBorder"
-                Background="#80F8FCFF"
+                Background="#40F8FCFF"
                 BorderBrush="#2E000000"
                 BorderThickness="1"
                 CornerRadius="14"
