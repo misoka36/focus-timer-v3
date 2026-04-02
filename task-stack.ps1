@@ -30,10 +30,15 @@ $script:TaskScrollViewer = $null
 $script:NewTaskInputPanel = $null
 $script:NewTaskTextBox = $null
 $script:AddTaskButton = $null
+$script:AddActionRow = $null
 $script:AddTaskButtonCard = $null
+$script:WindowDragHandle = $null
 
 $script:IsExpanded = $false
 $script:IsDragging = $false
+$script:IsWindowMoving = $false
+$script:IsWindowPositionManual = $false
+$script:WindowBottomAnchor = $null
 $script:DragStartPoint = $null
 $script:DragSourceTaskId = $null
 $script:DropInsertIndex = -1
@@ -587,12 +592,34 @@ function Set-WindowPosition {
         return
     }
 
+    $windowHeight = if ($script:MainWindow.ActualHeight -gt 0) { $script:MainWindow.ActualHeight } else { 120 }
     $workArea = [System.Windows.SystemParameters]::WorkArea
     $margin = 12
 
+    if ($script:IsWindowPositionManual) {
+        if ($null -eq $script:WindowBottomAnchor) {
+            $script:WindowBottomAnchor = [double]($script:MainWindow.Top + $windowHeight)
+        }
+
+        $top = [double]$script:WindowBottomAnchor - $windowHeight
+        $minTop = [double]$workArea.Top + $margin
+        $maxTop = [double]$workArea.Bottom - $windowHeight - $margin
+        if ($top -lt $minTop) {
+            $top = $minTop
+            $script:WindowBottomAnchor = $top + $windowHeight
+        }
+        elseif ($top -gt $maxTop) {
+            $top = $maxTop
+            $script:WindowBottomAnchor = $top + $windowHeight
+        }
+
+        $script:MainWindow.Top = $top
+        return
+    }
+
     $script:MainWindow.Left = $workArea.Left + $margin
-    $windowHeight = if ($script:MainWindow.ActualHeight -gt 0) { $script:MainWindow.ActualHeight } else { 120 }
     $script:MainWindow.Top = $workArea.Bottom - $windowHeight - $margin
+    $script:WindowBottomAnchor = [double]($script:MainWindow.Top + $windowHeight)
 }
 
 function Update-CollapsedTaskText {
@@ -605,6 +632,38 @@ function Update-CollapsedTaskText {
 
     $highest = $active[0]
     $script:CollapsedTaskText.Text = [string]$highest.text
+}
+
+function Start-WindowMoveDrag {
+    param([System.Windows.Input.MouseButtonEventArgs]$MouseEventArgs)
+
+    if (-not $script:MainWindow) {
+        return
+    }
+    if ($MouseEventArgs -and $MouseEventArgs.ChangedButton -ne [System.Windows.Input.MouseButton]::Left) {
+        return
+    }
+
+    Cancel-ScheduledCollapse
+    $script:IsWindowMoving = $true
+    $script:IsWindowPositionManual = $true
+    try {
+        $script:MainWindow.DragMove()
+    }
+    catch {
+        # ignore drag failures
+    }
+    finally {
+        $script:IsWindowMoving = $false
+        $windowHeight = if ($script:MainWindow.ActualHeight -gt 0) { $script:MainWindow.ActualHeight } else { 120 }
+        $script:WindowBottomAnchor = [double]($script:MainWindow.Top + $windowHeight)
+        if ($MouseEventArgs) {
+            $MouseEventArgs.Handled = $true
+        }
+        if ($script:IsExpanded -and $script:CardBorder -and -not $script:CardBorder.IsMouseOver) {
+            Schedule-Collapse
+        }
+    }
 }
 
 function Enter-EditMode {
@@ -873,8 +932,8 @@ function New-TaskRowControl {
     $textBox.AcceptsReturn = $true
     $textBox.TextWrapping = [System.Windows.TextWrapping]::Wrap
     $textBox.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
-    $textBox.MinHeight = 52
-    $textBox.MaxHeight = 140
+    $textBox.MinLines = 1
+    $textBox.MaxLines = 6
     $textBox.Visibility = [System.Windows.Visibility]::Collapsed
     $textBox.Tag = [pscustomobject]@{
         TaskId    = $taskId
@@ -983,6 +1042,9 @@ function Ensure-CollapseTimer {
                 return
             }
             if ($script:IsDragging) {
+                return
+            }
+            if ($script:IsWindowMoving) {
                 return
             }
             if ($script:CardBorder -and $script:CardBorder.IsMouseOver) {
@@ -1149,62 +1211,100 @@ function New-MainWindow {
                     <DockPanel LastChildFill="True">
                         <StackPanel DockPanel.Dock="Bottom"
                                     Margin="0,0,0,0">
-                            <Border x:Name="AddTaskButtonCard"
-                                    CornerRadius="10"
-                                    BorderThickness="1"
-                                    BorderBrush="#DCDCDC"
-                                    Background="Transparent">
-                                <Button x:Name="AddTaskButton"
-                                        HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Center"
-                                        VerticalContentAlignment="Center"
-                                        Padding="0"
+                            <Grid x:Name="AddActionRow">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="6" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Border x:Name="WindowDragHandle"
+                                        Grid.Column="0"
+                                        MinWidth="34"
+                                        CornerRadius="10"
+                                        BorderThickness="1"
+                                        BorderBrush="#DCDCDC"
                                         Background="Transparent"
-                                        BorderThickness="0"
-                                        FocusVisualStyle="{x:Null}"
-                                        OverridesDefaultStyle="True"
-                                        Cursor="Hand">
-                                    <Button.Template>
-                                        <ControlTemplate TargetType="{x:Type Button}">
-                                            <Border Background="Transparent">
-                                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
-                                            </Border>
-                                        </ControlTemplate>
-                                    </Button.Template>
-                                    <Grid Width="16"
-                                          Height="16">
-                                        <Rectangle Width="12"
+                                        Cursor="SizeAll">
+                                    <StackPanel Orientation="Vertical"
+                                                HorizontalAlignment="Center"
+                                                VerticalAlignment="Center">
+                                        <Rectangle Width="10"
                                                    Height="2"
                                                    RadiusX="1"
                                                    RadiusY="1"
                                                    Fill="#FFFFFF"
-                                                   HorizontalAlignment="Center"
-                                                   VerticalAlignment="Center" />
-                                        <Rectangle Width="2"
-                                                   Height="12"
+                                                   Margin="0,0,0,2" />
+                                        <Rectangle Width="10"
+                                                   Height="2"
                                                    RadiusX="1"
                                                    RadiusY="1"
                                                    Fill="#FFFFFF"
-                                                   HorizontalAlignment="Center"
-                                                   VerticalAlignment="Center" />
-                                    </Grid>
-                                </Button>
-                            </Border>
-                            <Border x:Name="NewTaskInputPanel"
-                                    Margin="0,8,0,0"
-                                    Visibility="Collapsed">
-                                <TextBox x:Name="NewTaskTextBox"
-                                         AcceptsReturn="True"
-                                         TextWrapping="Wrap"
-                                         VerticalScrollBarVisibility="Auto"
-                                         MinHeight="60"
-                                         MaxHeight="130"
-                                         FontSize="13"
-                                         Padding="8"
-                                         BorderBrush="#22000000"
-                                         BorderThickness="1" />
-                            </Border>
+                                                   Margin="0,0,0,2" />
+                                        <Rectangle Width="10"
+                                                   Height="2"
+                                                   RadiusX="1"
+                                                   RadiusY="1"
+                                                   Fill="#FFFFFF" />
+                                    </StackPanel>
+                                </Border>
+                                <Border x:Name="AddTaskButtonCard"
+                                        Grid.Column="2"
+                                        CornerRadius="10"
+                                        BorderThickness="1"
+                                        BorderBrush="#DCDCDC"
+                                        Background="Transparent">
+                                    <Button x:Name="AddTaskButton"
+                                            HorizontalAlignment="Stretch"
+                                            HorizontalContentAlignment="Center"
+                                            VerticalContentAlignment="Center"
+                                            Padding="0"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            FocusVisualStyle="{x:Null}"
+                                            OverridesDefaultStyle="True"
+                                            Cursor="Hand">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="{x:Type Button}">
+                                                <Border Background="Transparent">
+                                                    <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                                </Border>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                        <Grid Width="16"
+                                              Height="16">
+                                            <Rectangle Width="12"
+                                                       Height="2"
+                                                       RadiusX="1"
+                                                       RadiusY="1"
+                                                       Fill="#FFFFFF"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center" />
+                                            <Rectangle Width="2"
+                                                       Height="12"
+                                                       RadiusX="1"
+                                                       RadiusY="1"
+                                                       Fill="#FFFFFF"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Button>
+                                </Border>
+                                <Border x:Name="NewTaskInputPanel"
+                                        Grid.Column="2"
+                                        Visibility="Collapsed">
+                                    <TextBox x:Name="NewTaskTextBox"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             VerticalScrollBarVisibility="Auto"
+                                             MinLines="1"
+                                             MaxLines="6"
+                                             FontSize="13"
+                                             Padding="8"
+                                             BorderBrush="#22000000"
+                                             BorderThickness="1" />
+                                </Border>
+                            </Grid>
                         </StackPanel>
 
                         <ScrollViewer x:Name="TaskScrollViewer"
@@ -1230,13 +1330,21 @@ function New-MainWindow {
     $script:ExpandedArea = [System.Windows.Controls.Border]$window.FindName('ExpandedArea')
     $script:TaskListPanel = [System.Windows.Controls.StackPanel]$window.FindName('TaskListPanel')
     $script:TaskScrollViewer = [System.Windows.Controls.ScrollViewer]$window.FindName('TaskScrollViewer')
+    $script:AddActionRow = [System.Windows.Controls.Grid]$window.FindName('AddActionRow')
+    $script:WindowDragHandle = [System.Windows.Controls.Border]$window.FindName('WindowDragHandle')
     $script:NewTaskInputPanel = [System.Windows.Controls.Border]$window.FindName('NewTaskInputPanel')
     $script:NewTaskTextBox = [System.Windows.Controls.TextBox]$window.FindName('NewTaskTextBox')
     $script:AddTaskButton = [System.Windows.Controls.Button]$window.FindName('AddTaskButton')
     $script:AddTaskButtonCard = [System.Windows.Controls.Border]$window.FindName('AddTaskButtonCard')
+    if ($script:AddActionRow) {
+        $script:AddActionRow.Margin = [System.Windows.Thickness]::new(0, 0, 0, $script:TaskRowGap)
+    }
     if ($script:AddTaskButtonCard) {
         $script:AddTaskButtonCard.Padding = $script:TaskRowPadding
-        $script:AddTaskButtonCard.Margin = [System.Windows.Thickness]::new(0, 0, 0, $script:TaskRowGap)
+        $script:AddTaskButtonCard.Margin = [System.Windows.Thickness]::new(0)
+    }
+    if ($script:WindowDragHandle) {
+        $script:WindowDragHandle.Padding = $script:TaskRowPadding
     }
 
     $window.Add_ContentRendered({
@@ -1286,10 +1394,17 @@ function New-MainWindow {
         })
 
     $script:CardBorder.Add_MouseLeave({
-            if ($script:IsExpanded -and -not $script:IsDragging) {
+            if ($script:IsExpanded -and -not $script:IsDragging -and -not $script:IsWindowMoving) {
                 Schedule-Collapse
             }
         })
+
+    if ($script:WindowDragHandle) {
+        $script:WindowDragHandle.Add_MouseLeftButtonDown({
+                param($sender, $eventArgs)
+                Start-WindowMoveDrag -MouseEventArgs $eventArgs
+            })
+    }
 
     $script:AddTaskButton.Add_Click({
             Show-NewTaskInput
