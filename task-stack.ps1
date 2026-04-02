@@ -912,6 +912,10 @@ function New-TaskRowControl {
 }
 
 function Refresh-UI {
+    if ($script:CollapsedTaskText) {
+        $script:CollapsedTaskText.Visibility = if ($script:IsExpanded) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
+    }
+
     Update-CollapsedTaskText
     if (-not $script:IsDragging) {
         Reset-DragPreviewState
@@ -1008,6 +1012,9 @@ function Set-Expanded {
     }
 
     $script:IsExpanded = $Expanded
+    if ($script:CollapsedTaskText) {
+        $script:CollapsedTaskText.Visibility = if ($Expanded) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
+    }
     $script:ExpandedArea.Visibility = if ($Expanded) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
 
     if ($Expanded) {
@@ -1115,7 +1122,7 @@ function New-MainWindow {
 
                 <Border x:Name="ExpandedArea"
                         Grid.Row="1"
-                        Margin="0,10,0,0"
+                        Margin="0,0,0,0"
                         Visibility="Collapsed">
                     <DockPanel LastChildFill="True">
                         <StackPanel DockPanel.Dock="Bottom"
