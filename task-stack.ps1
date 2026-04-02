@@ -27,6 +27,7 @@ $script:CollapsedTaskText = $null
 $script:ExpandedArea = $null
 $script:TaskListPanel = $null
 $script:TaskScrollViewer = $null
+$script:NewTaskInputPanel = $null
 $script:NewTaskTextBox = $null
 $script:AddTaskButton = $null
 
@@ -586,11 +587,16 @@ function Update-CollapsedTaskText {
 function Enter-EditMode {
     param(
         [System.Windows.Controls.TextBlock]$TextBlock,
-        [System.Windows.Controls.TextBox]$TextBox
+        [System.Windows.Controls.TextBox]$TextBox,
+        [AllowNull()]
+        [System.Windows.Controls.Button]$EditButton
     )
 
     $TextBlock.Visibility = [System.Windows.Visibility]::Collapsed
     $TextBox.Visibility = [System.Windows.Visibility]::Visible
+    if ($EditButton) {
+        $EditButton.Visibility = [System.Windows.Visibility]::Collapsed
+    }
     $null = $TextBox.Focus()
     $TextBox.CaretIndex = $TextBox.Text.Length
 }
@@ -598,11 +604,16 @@ function Enter-EditMode {
 function Exit-EditMode {
     param(
         [System.Windows.Controls.TextBlock]$TextBlock,
-        [System.Windows.Controls.TextBox]$TextBox
+        [System.Windows.Controls.TextBox]$TextBox,
+        [AllowNull()]
+        [System.Windows.Controls.Button]$EditButton
     )
 
     $TextBox.Visibility = [System.Windows.Visibility]::Collapsed
     $TextBlock.Visibility = [System.Windows.Visibility]::Visible
+    if ($EditButton) {
+        $EditButton.Visibility = [System.Windows.Visibility]::Visible
+    }
 }
 
 function Commit-TextEdit {
@@ -618,6 +629,7 @@ function Commit-TextEdit {
 
     $taskId = [string]$context.TaskId
     $textBlock = [System.Windows.Controls.TextBlock]$context.TextBlock
+    $editButton = [System.Windows.Controls.Button]$context.EditButton
     $task = Get-TaskById -TaskId $taskId
     if (-not $task) {
         return
@@ -626,7 +638,7 @@ function Commit-TextEdit {
     if ($Cancel) {
         $TextBox.Text = [string]$task.text
         $textBlock.Text = [string]$task.text
-        Exit-EditMode -TextBlock $textBlock -TextBox $TextBox
+        Exit-EditMode -TextBlock $textBlock -TextBox $TextBox -EditButton $editButton
         return
     }
 
@@ -639,7 +651,7 @@ function Commit-TextEdit {
         $textBlock.Text = [string]$task.text
     }
 
-    Exit-EditMode -TextBlock $textBlock -TextBox $TextBox
+    Exit-EditMode -TextBlock $textBlock -TextBox $TextBox -EditButton $editButton
     Refresh-UI
 }
 
@@ -844,19 +856,21 @@ function New-TaskRowControl {
     $textBox.Tag = [pscustomobject]@{
         TaskId    = $taskId
         TextBlock = $textBlock
+        EditButton = $null
     }
 
-    $textBox.Add_KeyDown({
+    $textBox.Add_PreviewKeyDown({
             param($sender, $eventArgs)
-            $hasCtrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+            $hasShift = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0
             if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
                 Commit-TextEdit -TextBox $sender -Cancel
                 $eventArgs.Handled = $true
                 return
             }
-            if ($eventArgs.Key -eq [System.Windows.Input.Key]::Enter -and $hasCtrl) {
+            if ($eventArgs.Key -eq [System.Windows.Input.Key]::Enter -and -not $hasShift) {
                 Commit-TextEdit -TextBox $sender
                 $eventArgs.Handled = $true
+                return
             }
         })
 
@@ -880,10 +894,15 @@ function New-TaskRowControl {
         TextBlock = $textBlock
         TextBox   = $textBox
     }
+    $textBox.Tag = [pscustomobject]@{
+        TaskId     = $taskId
+        TextBlock  = $textBlock
+        EditButton = $editButton
+    }
     $editButton.Add_Click({
             param($sender, $eventArgs)
             $context = $sender.Tag
-            Enter-EditMode -TextBlock $context.TextBlock -TextBox $context.TextBox
+            Enter-EditMode -TextBlock $context.TextBlock -TextBox $context.TextBox -EditButton ([System.Windows.Controls.Button]$sender)
             $eventArgs.Handled = $true
         })
     $actionPanel.Children.Insert(0, $editButton) | Out-Null
@@ -903,7 +922,7 @@ function Refresh-UI {
 
         if ($active.Count -eq 0) {
             $emptyState = [System.Windows.Controls.TextBlock]::new()
-            $emptyState.Text = 'No active tasks yet. Add one from the input below.'
+            $emptyState.Text = 'No active tasks yet. Click Add to create one.'
             $emptyState.Margin = [System.Windows.Thickness]::new(4, 2, 4, 8)
             $emptyState.TextWrapping = [System.Windows.TextWrapping]::Wrap
             $emptyState.Foreground = [System.Windows.Media.Brushes]::DimGray
@@ -984,6 +1003,7 @@ function Set-Expanded {
 
     if (-not $Expanded) {
         Reset-DragPreviewState
+        Hide-NewTaskInput -ClearText
     }
 
     $script:IsExpanded = $Expanded
@@ -998,12 +1018,49 @@ function Set-Expanded {
     }
 }
 
+function Show-NewTaskInput {
+    if (-not $script:NewTaskInputPanel -or -not $script:NewTaskTextBox) {
+        return
+    }
+
+    $script:NewTaskInputPanel.Visibility = [System.Windows.Visibility]::Visible
+    if ($script:AddTaskButton) {
+        $script:AddTaskButton.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+    $null = $script:NewTaskTextBox.Focus()
+    $script:NewTaskTextBox.CaretIndex = $script:NewTaskTextBox.Text.Length
+}
+
+function Hide-NewTaskInput {
+    param([switch]$ClearText)
+
+    if (-not $script:NewTaskInputPanel -or -not $script:NewTaskTextBox) {
+        return
+    }
+
+    if ($ClearText) {
+        $script:NewTaskTextBox.Text = ''
+    }
+
+    $script:NewTaskInputPanel.Visibility = [System.Windows.Visibility]::Collapsed
+    if ($script:AddTaskButton) {
+        $script:AddTaskButton.Visibility = [System.Windows.Visibility]::Visible
+    }
+}
+
 function Add-NewTaskFromInput {
+    if ($script:NewTaskInputPanel -and $script:NewTaskInputPanel.Visibility -ne [System.Windows.Visibility]::Visible) {
+        Show-NewTaskInput
+        return
+    }
+
     $text = $script:NewTaskTextBox.Text
     if (Add-Task -Text $text) {
         $script:NewTaskTextBox.Text = ''
         Refresh-UI
     }
+
+    Show-NewTaskInput
 }
 
 function New-MainWindow {
@@ -1055,22 +1112,26 @@ function New-MainWindow {
                                 BorderBrush="#22000000"
                                 BorderThickness="0,1,0,0">
                             <StackPanel>
-                                <TextBox x:Name="NewTaskTextBox"
-                                         AcceptsReturn="True"
-                                         TextWrapping="Wrap"
-                                         VerticalScrollBarVisibility="Auto"
-                                         MinHeight="60"
-                                         MaxHeight="130"
-                                         FontSize="13"
-                                         Padding="8"
-                                         BorderBrush="#22000000"
-                                         BorderThickness="1" />
                                 <Button x:Name="AddTaskButton"
-                                        Content="Add (Enter)"
+                                        Content="Add"
                                         HorizontalAlignment="Right"
-                                        Margin="0,8,0,0"
+                                        Margin="0,0,0,0"
                                         Padding="10,4"
                                         FontSize="12" />
+                                <Border x:Name="NewTaskInputPanel"
+                                        Margin="0,8,0,0"
+                                        Visibility="Collapsed">
+                                    <TextBox x:Name="NewTaskTextBox"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             VerticalScrollBarVisibility="Auto"
+                                             MinHeight="60"
+                                             MaxHeight="130"
+                                             FontSize="13"
+                                             Padding="8"
+                                             BorderBrush="#22000000"
+                                             BorderThickness="1" />
+                                </Border>
                             </StackPanel>
                         </Border>
 
@@ -1097,6 +1158,7 @@ function New-MainWindow {
     $script:ExpandedArea = [System.Windows.Controls.Border]$window.FindName('ExpandedArea')
     $script:TaskListPanel = [System.Windows.Controls.StackPanel]$window.FindName('TaskListPanel')
     $script:TaskScrollViewer = [System.Windows.Controls.ScrollViewer]$window.FindName('TaskScrollViewer')
+    $script:NewTaskInputPanel = [System.Windows.Controls.Border]$window.FindName('NewTaskInputPanel')
     $script:NewTaskTextBox = [System.Windows.Controls.TextBox]$window.FindName('NewTaskTextBox')
     $script:AddTaskButton = [System.Windows.Controls.Button]$window.FindName('AddTaskButton')
 
@@ -1153,7 +1215,7 @@ function New-MainWindow {
         })
 
     $script:AddTaskButton.Add_Click({
-            Add-NewTaskFromInput
+            Show-NewTaskInput
         })
 
     $script:NewTaskTextBox.Add_PreviewKeyDown({
