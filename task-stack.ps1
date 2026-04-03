@@ -46,6 +46,12 @@ $script:TaskRowGap = 4
 $script:TaskRowPadding = [System.Windows.Thickness]::new(8, 5, 8, 5)
 $script:CardPaddingExpanded = [System.Windows.Thickness]::new(10, 8, 10, 8)
 $script:CardPaddingCollapsed = [System.Windows.Thickness]::new(8, 6, 8, 6)
+$script:MainCardBackgroundHex = '#44F8FCFF'
+$script:TaskCardBackgroundHex = '#3AFFFFFF'
+$script:TaskCardHighestBackgroundHex = '#4CFFFFFF'
+$script:TaskCardBorderHex = '#88D1D5DB'
+$script:TaskCardHighestBorderHex = '#9AA7D3B5'
+$script:FlatIconButtonTemplate = $null
 $script:ExpandedTopGap = 6
 $script:AddActionTopGap = 6
 $script:CollapsedTextLeftOffset = -2
@@ -819,6 +825,65 @@ function Test-IsTextInputActive {
     return (Test-HasAncestorType -StartNode $focused -TargetType ([System.Windows.Controls.TextBox]))
 }
 
+function New-HexBrush {
+    param([string]$Hex)
+
+    return [System.Windows.Media.Brush]([System.Windows.Media.BrushConverter]::new().ConvertFromString($Hex))
+}
+
+function Get-FlatIconButtonTemplate {
+    if ($script:FlatIconButtonTemplate) {
+        return $script:FlatIconButtonTemplate
+    }
+
+    [xml]$templateXaml = @'
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 TargetType="{x:Type Button}">
+    <Border Background="Transparent">
+        <ContentPresenter HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+    </Border>
+</ControlTemplate>
+'@
+
+    $reader = [System.Xml.XmlNodeReader]::new($templateXaml)
+    $script:FlatIconButtonTemplate = [System.Windows.Controls.ControlTemplate]([System.Windows.Markup.XamlReader]::Load($reader))
+    return $script:FlatIconButtonTemplate
+}
+
+function New-ActionIconButton {
+    param(
+        [string]$GlyphHex,
+        [string]$ToolTip,
+        [string]$IconColorHex = '#1F2937'
+    )
+
+    $button = [System.Windows.Controls.Button]::new()
+    $button.Width = 24
+    $button.Height = 24
+    $button.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+    $button.Padding = [System.Windows.Thickness]::new(0)
+    $button.Background = [System.Windows.Media.Brushes]::Transparent
+    $button.BorderThickness = [System.Windows.Thickness]::new(0)
+    $button.FocusVisualStyle = $null
+    $button.Cursor = [System.Windows.Input.Cursors]::Hand
+    $button.ToolTip = $ToolTip
+    $button.OverridesDefaultStyle = $true
+    $button.Template = Get-FlatIconButtonTemplate
+
+    $icon = [System.Windows.Controls.TextBlock]::new()
+    $icon.Text = [string]([char]([System.Convert]::ToInt32($GlyphHex, 16)))
+    $icon.FontFamily = [System.Windows.Media.FontFamily]::new('Segoe MDL2 Assets')
+    $icon.FontSize = 14
+    $icon.Foreground = New-HexBrush -Hex $IconColorHex
+    $icon.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    $icon.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+
+    $button.Content = $icon
+    return $button
+}
+
 function New-TaskRowControl {
     param(
         [Parameter(Mandatory)]
@@ -836,12 +901,12 @@ function New-TaskRowControl {
     $row.Tag = $taskId
     $row.Cursor = [System.Windows.Input.Cursors]::SizeAll
     if ($IsHighestPriority) {
-        $row.Background = [System.Windows.Media.Brushes]::WhiteSmoke
-        $row.BorderBrush = [System.Windows.Media.Brushes]::DarkSeaGreen
+        $row.Background = New-HexBrush -Hex $script:TaskCardHighestBackgroundHex
+        $row.BorderBrush = New-HexBrush -Hex $script:TaskCardHighestBorderHex
     }
     else {
-        $row.Background = [System.Windows.Media.Brushes]::White
-        $row.BorderBrush = [System.Windows.Media.Brushes]::Gainsboro
+        $row.Background = New-HexBrush -Hex $script:TaskCardBackgroundHex
+        $row.BorderBrush = New-HexBrush -Hex $script:TaskCardBorderHex
     }
 
     $dock = [System.Windows.Controls.DockPanel]::new()
@@ -912,13 +977,10 @@ function New-TaskRowControl {
 
     $actionPanel = [System.Windows.Controls.StackPanel]::new()
     $actionPanel.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    $actionPanel.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
     [System.Windows.Controls.DockPanel]::SetDock($actionPanel, [System.Windows.Controls.Dock]::Right)
 
-    $completeButton = [System.Windows.Controls.Button]::new()
-    $completeButton.Content = 'Done'
-    $completeButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
-    $completeButton.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
-    $completeButton.FontSize = 11
+    $completeButton = New-ActionIconButton -GlyphHex 'E73E' -ToolTip 'Complete task' -IconColorHex '#0F766E'
     $completeButton.Tag = $taskId
     $completeButton.Add_Click({
             param($sender, $eventArgs)
@@ -926,11 +988,7 @@ function New-TaskRowControl {
             Refresh-UI
         })
 
-    $deleteButton = [System.Windows.Controls.Button]::new()
-    $deleteButton.Content = 'Delete'
-    $deleteButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
-    $deleteButton.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
-    $deleteButton.FontSize = 11
+    $deleteButton = New-ActionIconButton -GlyphHex 'E74D' -ToolTip 'Delete task' -IconColorHex '#B91C1C'
     $deleteButton.Tag = $taskId
     $deleteButton.Add_Click({
             param($sender, $eventArgs)
@@ -991,11 +1049,7 @@ function New-TaskRowControl {
     $textGrid.Children.Add($textBox) | Out-Null
     $dock.Children.Add($textGrid) | Out-Null
 
-    $editButton = [System.Windows.Controls.Button]::new()
-    $editButton.Content = 'Edit'
-    $editButton.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
-    $editButton.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
-    $editButton.FontSize = 11
+    $editButton = New-ActionIconButton -GlyphHex 'E70F' -ToolTip 'Edit task' -IconColorHex '#334155'
     $editButton.Tag = [pscustomobject]@{
         TextBlock = $textBlock
         TextBox   = $textBox
@@ -1209,7 +1263,7 @@ function New-MainWindow {
         Topmost="True">
     <Grid Margin="0">
         <Border x:Name="CardBorder"
-                Background="#40F8FCFF"
+                Background="#44F8FCFF"
                 BorderBrush="#2E000000"
                 BorderThickness="1"
                 CornerRadius="14"
@@ -1248,8 +1302,8 @@ function New-MainWindow {
                                         Grid.Column="0"
                                         MinWidth="34"
                                         CornerRadius="10"
-                                        BorderThickness="1"
-                                        BorderBrush="#DCDCDC"
+                                        BorderThickness="0"
+                                        BorderBrush="Transparent"
                                         Background="Transparent"
                                         Cursor="SizeAll">
                                     <StackPanel Orientation="Vertical"
@@ -1278,7 +1332,7 @@ function New-MainWindow {
                                         Grid.Column="2"
                                         CornerRadius="10"
                                         BorderThickness="1"
-                                        BorderBrush="#DCDCDC"
+                                        BorderBrush="#88D1D5DB"
                                         Background="Transparent">
                                     <Button x:Name="AddTaskButton"
                                             HorizontalAlignment="Stretch"
@@ -1354,6 +1408,7 @@ function New-MainWindow {
     $script:MainWindow = $window
     $script:CardBorder = [System.Windows.Controls.Border]$window.FindName('CardBorder')
     if ($script:CardBorder) {
+        $script:CardBorder.Background = New-HexBrush -Hex $script:MainCardBackgroundHex
         $script:CardBorder.Padding = $script:CardPaddingCollapsed
     }
     $script:CollapsedTaskText = [System.Windows.Controls.TextBlock]$window.FindName('CollapsedTaskText')
@@ -1378,6 +1433,7 @@ function New-MainWindow {
     if ($script:AddTaskButtonCard) {
         $script:AddTaskButtonCard.Padding = $script:TaskRowPadding
         $script:AddTaskButtonCard.Margin = [System.Windows.Thickness]::new(0)
+        $script:AddTaskButtonCard.BorderBrush = New-HexBrush -Hex $script:TaskCardBorderHex
     }
     if ($script:WindowDragHandle) {
         $script:WindowDragHandle.Padding = $script:TaskRowPadding
