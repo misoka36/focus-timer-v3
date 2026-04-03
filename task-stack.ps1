@@ -1380,8 +1380,8 @@ function New-MainWindow {
                                              VerticalScrollBarVisibility="Auto"
                                              MinLines="1"
                                              MaxLines="6"
-                                             FontSize="13"
-                                             Padding="8"
+                                             FontSize="12"
+                                             Padding="0"
                                              BorderBrush="#22000000"
                                              BorderThickness="1" />
                                 </Border>
@@ -1434,6 +1434,10 @@ function New-MainWindow {
         $script:AddTaskButtonCard.Padding = $script:TaskRowPadding
         $script:AddTaskButtonCard.Margin = [System.Windows.Thickness]::new(0)
         $script:AddTaskButtonCard.BorderBrush = New-HexBrush -Hex $script:TaskCardBorderHex
+    }
+    if ($script:NewTaskTextBox) {
+        $script:NewTaskTextBox.FontSize = 12
+        $script:NewTaskTextBox.Padding = [System.Windows.Thickness]::new(0)
     }
     if ($script:WindowDragHandle) {
         $script:WindowDragHandle.Padding = $script:TaskRowPadding
