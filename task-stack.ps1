@@ -50,7 +50,7 @@ $script:MainCardBackgroundHex = '#44F8FCFF'
 $script:TaskCardBackgroundHex = '#3AFFFFFF'
 $script:TaskCardHighestBackgroundHex = '#4CFFFFFF'
 $script:TaskCardBorderHex = '#88D1D5DB'
-$script:TaskCardHighestBorderHex = '#9AA7D3B5'
+$script:TaskCardHighestBorderHex = '#FF16A34A'
 $script:FlatIconButtonTemplate = $null
 $script:ExpandedTopGap = 6
 $script:AddActionTopGap = 6
@@ -611,6 +611,7 @@ function Update-DragPreviewFromMouseY {
     }
 
     $script:DropInsertIndex = $insertIndex
+    Update-TaskRowHighlightState
 }
 
 function Reset-DragPreviewState {
@@ -884,6 +885,40 @@ function New-ActionIconButton {
     return $button
 }
 
+function Set-TaskRowVisualStyle {
+    param(
+        [System.Windows.Controls.Border]$Row,
+        [bool]$IsHighestPriority
+    )
+
+    if (-not $Row) {
+        return
+    }
+
+    $Row.BorderThickness = [System.Windows.Thickness]::new(1)
+    if ($IsHighestPriority) {
+        $Row.BorderThickness = [System.Windows.Thickness]::new(1)
+        $Row.Background = New-HexBrush -Hex $script:TaskCardHighestBackgroundHex
+        $Row.BorderBrush = New-HexBrush -Hex $script:TaskCardHighestBorderHex
+    }
+    else {
+        $Row.Background = New-HexBrush -Hex $script:TaskCardBackgroundHex
+        $Row.BorderBrush = New-HexBrush -Hex $script:TaskCardBorderHex
+    }
+}
+
+function Update-TaskRowHighlightState {
+    if (-not $script:TaskListPanel) {
+        return
+    }
+
+    $rows = @(Get-VisibleTaskRows)
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        $isHighest = (-not $script:IsDragging) -and ($i -eq 0)
+        Set-TaskRowVisualStyle -Row ([System.Windows.Controls.Border]$rows[$i]) -IsHighestPriority:$isHighest
+    }
+}
+
 function New-TaskRowControl {
     param(
         [Parameter(Mandatory)]
@@ -897,17 +932,9 @@ function New-TaskRowControl {
     $row.Margin = [System.Windows.Thickness]::new(0, 0, 0, $script:TaskRowGap)
     $row.Padding = $script:TaskRowPadding
     $row.CornerRadius = [System.Windows.CornerRadius]::new(10)
-    $row.BorderThickness = [System.Windows.Thickness]::new(1)
     $row.Tag = $taskId
     $row.Cursor = [System.Windows.Input.Cursors]::SizeAll
-    if ($IsHighestPriority) {
-        $row.Background = New-HexBrush -Hex $script:TaskCardHighestBackgroundHex
-        $row.BorderBrush = New-HexBrush -Hex $script:TaskCardHighestBorderHex
-    }
-    else {
-        $row.Background = New-HexBrush -Hex $script:TaskCardBackgroundHex
-        $row.BorderBrush = New-HexBrush -Hex $script:TaskCardBorderHex
-    }
+    Set-TaskRowVisualStyle -Row $row -IsHighestPriority:$IsHighestPriority
 
     $dock = [System.Windows.Controls.DockPanel]::new()
     $dock.LastChildFill = $true
@@ -956,6 +983,7 @@ function New-TaskRowControl {
 
             $sourceRow = [System.Windows.Controls.Border]$sender
             $script:IsDragging = $true
+            Update-TaskRowHighlightState
             $sourceRow.Opacity = 0.75
             Update-DragPreviewFromMouseY -MouseY $currentPoint.Y
             try {
@@ -1098,6 +1126,7 @@ function Refresh-UI {
                 $row = New-TaskRowControl -Task $active[$i] -IsHighestPriority:$isHighest
                 $script:TaskListPanel.Children.Add($row) | Out-Null
             }
+            Update-TaskRowHighlightState
         }
     }
 
