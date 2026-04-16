@@ -19,6 +19,7 @@ Add-Type -AssemblyName System.Drawing
 
 $script:AppRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:DataFilePath = Join-Path $script:AppRoot 'tasks.json'
+$script:TimelineFilePath = Join-Path $script:AppRoot 'today-timeline.txt'
 $script:AllTasks = [System.Collections.ArrayList]::new()
 
 $script:MainWindow = $null
@@ -65,6 +66,144 @@ $script:IsShuttingDown = $false
 
 function Get-IsoUtcNow {
     return (Get-Date).ToUniversalTime().ToString('o')
+}
+
+function Convert-IsoUtcToLocalDateTime {
+    param(
+        [AllowNull()]
+        [string]$IsoUtc
+    )
+
+    if ([string]::IsNullOrWhiteSpace($IsoUtc)) {
+        return $null
+    }
+
+    $parsed = [datetimeoffset]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::RoundtripKind
+    if (-not [datetimeoffset]::TryParse([string]$IsoUtc, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $null
+    }
+
+    return $parsed.ToLocalTime().DateTime
+}
+
+function Round-DateTimeToNearestTenMinutes {
+    param([datetime]$Value)
+
+    $base = Get-Date -Year $Value.Year -Month $Value.Month -Day $Value.Day -Hour $Value.Hour -Minute 0 -Second 0
+    $minutesFromHour = $Value.Minute + ($Value.Second / 60.0) + ($Value.Millisecond / 60000.0)
+    $roundedMinutes = [int]([Math]::Round($minutesFromHour / 10.0, [System.MidpointRounding]::AwayFromZero) * 10)
+    return $base.AddMinutes($roundedMinutes)
+}
+
+function Get-TimelineTimeLabel {
+    param(
+        [AllowNull()]
+        [string]$IsoUtc,
+        [datetime]$TodayLocalDate
+    )
+
+    $local = Convert-IsoUtcToLocalDateTime -IsoUtc $IsoUtc
+    if ($null -eq $local) {
+        return '**:**'
+    }
+
+    if ($local.Date -ne $TodayLocalDate.Date) {
+        return '**:**'
+    }
+
+    $rounded = Round-DateTimeToNearestTenMinutes -Value $local
+    return $rounded.ToString('HH:mm')
+}
+
+function Convert-TaskTextToTimelineLine {
+    param(
+        [AllowNull()]
+        [string]$Text
+    )
+
+    $normalized = Normalize-TaskText -Text $Text
+    if ([string]::IsNullOrWhiteSpace($normalized)) {
+        return '(untitled)'
+    }
+
+    return ([regex]::Replace($normalized, '\s+', ' '))
+}
+
+function Get-CompletedTasksByCompletionTime {
+    return @(
+        $script:AllTasks |
+        Where-Object { $_.status -eq 'completed' } |
+        Sort-Object -Property @{
+            Expression = {
+                if ([string]::IsNullOrWhiteSpace([string]$_.completedAt)) {
+                    [string]$_.updatedAt
+                }
+                else {
+                    [string]$_.completedAt
+                }
+            }
+        }, @{
+            Expression = { [string]$_.updatedAt }
+        }
+    )
+}
+
+function Get-TimelineTaskStartIsoUtc {
+    $active = @(Get-ActiveTasks)
+    if ($active.Count -eq 0) {
+        return $null
+    }
+
+    $completed = @(Get-CompletedTasksByCompletionTime)
+    if ($completed.Count -gt 0) {
+        $latestCompleted = $completed[$completed.Count - 1]
+        if (-not [string]::IsNullOrWhiteSpace([string]$latestCompleted.completedAt)) {
+            return [string]$latestCompleted.completedAt
+        }
+        return [string]$latestCompleted.updatedAt
+    }
+
+    $currentTask = $active[0]
+    if (-not [string]::IsNullOrWhiteSpace([string]$currentTask.createdAt)) {
+        return [string]$currentTask.createdAt
+    }
+    return [string]$currentTask.updatedAt
+}
+
+function Build-TodayTimelineText {
+    $completed = @(Get-CompletedTasksByCompletionTime)
+    $active = @(Get-ActiveTasks)
+    $todayLocal = (Get-Date).Date
+    $lines = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($entry in $completed) {
+        $completionIso = if ([string]::IsNullOrWhiteSpace([string]$entry.completedAt)) { [string]$entry.updatedAt } else { [string]$entry.completedAt }
+        $completionLocal = Convert-IsoUtcToLocalDateTime -IsoUtc $completionIso
+        if ($null -eq $completionLocal -or $completionLocal.Date -ne $todayLocal) {
+            continue
+        }
+
+        $timeLabel = Get-TimelineTimeLabel -IsoUtc $completionIso -TodayLocalDate $todayLocal
+        $taskLabel = Convert-TaskTextToTimelineLine -Text ([string]$entry.text)
+        $lines.Add(('{0} {1}' -f $timeLabel, $taskLabel))
+    }
+
+    if ($active.Count -gt 0) {
+        $currentTask = $active[0]
+        $currentStartIso = Get-TimelineTaskStartIsoUtc
+        $currentTime = Get-TimelineTimeLabel -IsoUtc $currentStartIso -TodayLocalDate $todayLocal
+        $currentLabel = Convert-TaskTextToTimelineLine -Text ([string]$currentTask.text)
+        $lines.Add(('{0} {1}' -f $currentTime, $currentLabel))
+    }
+
+    return ($lines -join [Environment]::NewLine)
+}
+
+function Save-TimelineTextFile {
+    $text = Build-TodayTimelineText
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($script:TimelineFilePath, $text, $utf8NoBom)
 }
 
 function Normalize-TaskText {
@@ -338,6 +477,8 @@ function Save-TaskStore {
     else {
         Move-Item -LiteralPath $tempPath -Destination $script:DataFilePath -Force
     }
+
+    Save-TimelineTextFile
 }
 
 function Add-Task {
@@ -1619,6 +1760,10 @@ try {
     }
 
     Initialize-TaskStore
+
+    if (-not $ValidateOnly) {
+        Save-TimelineTextFile
+    }
 
     if ($ValidateOnly) {
         Test-UiBuild

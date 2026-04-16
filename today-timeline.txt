@@ -1,0 +1,11 @@
+00:10 bbb
+00:10 aaa
+00:10 bbb
+00:10 aaa
+00:20 ddd
+00:20 eee
+00:20 ccc
+00:20 bbb
+00:20 aaa
+00:20 fuga
+00:20 hoge
