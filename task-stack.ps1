@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$ValidateOnly
 )
@@ -149,6 +149,78 @@ function Get-CompletedTasksByCompletionTime {
     )
 }
 
+function Get-TaskPartialCompletionHistory {
+    param(
+        [AllowNull()]
+        [object]$Task
+    )
+
+    if ($null -eq $Task) {
+        return @()
+    }
+
+    $prop = $Task.PSObject.Properties['partialCompletionHistory']
+    if ($null -eq $prop -or $null -eq $prop.Value) {
+        return @()
+    }
+
+    $history = [System.Collections.Generic.List[string]]::new()
+    foreach ($stamp in @($prop.Value)) {
+        $value = [string]$stamp
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $history.Add($value)
+        }
+    }
+
+    return $history.ToArray()
+}
+
+function Get-TaskPartialCompletionCount {
+    param(
+        [AllowNull()]
+        [object]$Task
+    )
+
+    return @(Get-TaskPartialCompletionHistory -Task $Task).Count
+}
+
+function Ensure-TaskPartialCompletionHistory {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Task
+    )
+
+    $existing = @(Get-TaskPartialCompletionHistory -Task $Task)
+    $history = [System.Collections.ArrayList]::new()
+    foreach ($stamp in $existing) {
+        [void]$history.Add([string]$stamp)
+    }
+
+    if ($null -eq $Task.PSObject.Properties['partialCompletionHistory']) {
+        Add-Member -InputObject $Task -MemberType NoteProperty -Name partialCompletionHistory -Value $history
+    }
+    else {
+        $Task.partialCompletionHistory = $history
+    }
+
+    Write-Output -NoEnumerate $history
+}
+
+function Get-IsoUtcSortKey {
+    param(
+        [AllowNull()]
+        [string]$IsoUtc
+    )
+
+    $parsed = [datetimeoffset]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::RoundtripKind
+    if ([datetimeoffset]::TryParse([string]$IsoUtc, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return [long]$parsed.UtcTicks
+    }
+
+    return [long]::MaxValue
+}
+
 function Get-TimelineTaskStartIsoUtc {
     $active = @(Get-ActiveTasks)
     if ($active.Count -eq 0) {
@@ -172,20 +244,49 @@ function Get-TimelineTaskStartIsoUtc {
 }
 
 function Build-TodayTimelineText {
-    $completed = @(Get-CompletedTasksByCompletionTime)
     $active = @(Get-ActiveTasks)
     $todayLocal = (Get-Date).Date
+    $events = [System.Collections.Generic.List[object]]::new()
     $lines = [System.Collections.Generic.List[string]]::new()
 
-    foreach ($entry in $completed) {
-        $completionIso = if ([string]::IsNullOrWhiteSpace([string]$entry.completedAt)) { [string]$entry.updatedAt } else { [string]$entry.completedAt }
+    foreach ($task in $script:AllTasks) {
+        foreach ($partialIso in (Get-TaskPartialCompletionHistory -Task $task)) {
+            $local = Convert-IsoUtcToLocalDateTime -IsoUtc $partialIso
+            if ($null -eq $local -or $local.Date -ne $todayLocal) {
+                continue
+            }
+
+            $events.Add([pscustomobject]@{
+                    sortKey = Get-IsoUtcSortKey -IsoUtc $partialIso
+                    iso     = [string]$partialIso
+                    text    = [string]$task.text
+                })
+        }
+
+        if ([string]$task.status -ne 'completed') {
+            continue
+        }
+
+        $completionIso = if ([string]::IsNullOrWhiteSpace([string]$task.completedAt)) { [string]$task.updatedAt } else { [string]$task.completedAt }
         $completionLocal = Convert-IsoUtcToLocalDateTime -IsoUtc $completionIso
         if ($null -eq $completionLocal -or $completionLocal.Date -ne $todayLocal) {
             continue
         }
 
-        $timeLabel = Get-TimelineTimeLabel -IsoUtc $completionIso -TodayLocalDate $todayLocal
-        $taskLabel = Convert-TaskTextToTimelineLine -Text ([string]$entry.text)
+        $events.Add([pscustomobject]@{
+                sortKey = Get-IsoUtcSortKey -IsoUtc $completionIso
+                iso     = [string]$completionIso
+                text    = [string]$task.text
+            })
+    }
+
+    $orderedEvents = @(
+        $events |
+        Sort-Object -Property @{ Expression = { [long]$_.sortKey } }, @{ Expression = { [string]$_.iso } }, @{ Expression = { [string]$_.text } }
+    )
+    foreach ($event in $orderedEvents) {
+        $timeLabel = Get-TimelineTimeLabel -IsoUtc ([string]$event.iso) -TodayLocalDate $todayLocal
+        $taskLabel = Convert-TaskTextToTimelineLine -Text ([string]$event.text)
         $lines.Add(('{0} {1}' -f $timeLabel, $taskLabel))
     }
 
@@ -259,17 +360,28 @@ function New-TaskObject {
         [string]$CreatedAt,
         [string]$UpdatedAt,
         [AllowNull()]
-        [string]$CompletedAt
+        [string]$CompletedAt,
+        [AllowEmptyCollection()]
+        [object[]]$PartialCompletionHistory = @()
     )
 
+    $partialHistory = [System.Collections.ArrayList]::new()
+    foreach ($stamp in @($PartialCompletionHistory)) {
+        $value = [string]$stamp
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            [void]$partialHistory.Add($value)
+        }
+    }
+
     return [pscustomobject]@{
-        id          = $Id
-        text        = $Text
-        order       = $Order
-        status      = $Status
-        createdAt   = $CreatedAt
-        updatedAt   = $UpdatedAt
-        completedAt = $CompletedAt
+        id                       = $Id
+        text                     = $Text
+        order                    = $Order
+        status                   = $Status
+        createdAt                = $CreatedAt
+        updatedAt                = $UpdatedAt
+        completedAt              = $CompletedAt
+        partialCompletionHistory = $partialHistory
     }
 }
 
@@ -389,12 +501,22 @@ function Try-LoadTaskStoreFromPath {
                 $completedAt = if ([string]::IsNullOrWhiteSpace([string]$entry.completedAt)) { $updatedAt } else { [string]$entry.completedAt }
             }
 
+            $partialCompletionHistory = @()
+            if ($null -ne $entry.PSObject.Properties['partialCompletionHistory']) {
+                foreach ($stamp in @($entry.partialCompletionHistory)) {
+                    $stampValue = [string]$stamp
+                    if (-not [string]::IsNullOrWhiteSpace($stampValue)) {
+                        $partialCompletionHistory += $stampValue
+                    }
+                }
+            }
+
             $orderValue = 0
             if ($null -ne $entry.PSObject.Properties['order']) {
                 [void][int]::TryParse([string]$entry.order, [ref]$orderValue)
             }
 
-            $task = New-TaskObject -Id $id -Text $text -Order $orderValue -Status $status -CreatedAt $createdAt -UpdatedAt $updatedAt -CompletedAt $completedAt
+            $task = New-TaskObject -Id $id -Text $text -Order $orderValue -Status $status -CreatedAt $createdAt -UpdatedAt $updatedAt -CompletedAt $completedAt -PartialCompletionHistory $partialCompletionHistory
             [void]$script:AllTasks.Add($task)
         }
 
@@ -439,13 +561,16 @@ function Save-TaskStore {
     $serializedTasks = @(
         $script:AllTasks | ForEach-Object {
             [ordered]@{
-                id          = [string]$_.id
-                text        = [string]$_.text
-                order       = [int]$_.order
-                status      = [string]$_.status
-                createdAt   = [string]$_.createdAt
-                updatedAt   = [string]$_.updatedAt
-                completedAt = if ($null -eq $_.completedAt -or [string]$_.completedAt -eq '') { $null } else { [string]$_.completedAt }
+                id                       = [string]$_.id
+                text                     = [string]$_.text
+                order                    = [int]$_.order
+                status                   = [string]$_.status
+                createdAt                = [string]$_.createdAt
+                updatedAt                = [string]$_.updatedAt
+                completedAt              = if ($null -eq $_.completedAt -or [string]$_.completedAt -eq '') { $null } else { [string]$_.completedAt }
+                partialCompletionHistory = @(
+                    (Get-TaskPartialCompletionHistory -Task $_) | ForEach-Object { [string]$_ }
+                )
             }
         }
     )
@@ -536,6 +661,29 @@ function Complete-Task {
     $task.completedAt = $now
     $task.updatedAt = $now
     Normalize-ActiveOrder
+    Save-TaskStore
+}
+
+function Partially-Complete-Task {
+    param([string]$TaskId)
+
+    $task = Get-TaskById -TaskId $TaskId
+    if (-not $task -or $task.status -ne 'active') {
+        return
+    }
+
+    $now = Get-IsoUtcNow
+    $history = Ensure-TaskPartialCompletionHistory -Task $task
+    if ($null -eq $history) {
+        $history = [System.Collections.ArrayList]$task.partialCompletionHistory
+    }
+    if ($null -eq $history) {
+        $history = [System.Collections.ArrayList]::new()
+        $task.partialCompletionHistory = $history
+    }
+
+    [void]$history.Add($now)
+    $task.updatedAt = $now
     Save-TaskStore
 }
 
@@ -891,18 +1039,21 @@ function Commit-TextEdit {
 
     if ($Cancel) {
         $TextBox.Text = [string]$task.text
-        $textBlock.Text = [string]$task.text
+        Set-TaskTextBlockContent -TextBlock $textBlock -Task $task
         Exit-EditMode -TextBlock $textBlock -TextBox $TextBox -EditButton $editButton
         return
     }
 
     $updated = Update-TaskText -TaskId $taskId -Text $TextBox.Text
     if ($updated) {
-        $textBlock.Text = Normalize-TaskText -Text $TextBox.Text
+        $latestTask = Get-TaskById -TaskId $taskId
+        if ($latestTask) {
+            Set-TaskTextBlockContent -TextBlock $textBlock -Task $latestTask
+        }
     }
     else {
         $TextBox.Text = [string]$task.text
-        $textBlock.Text = [string]$task.text
+        Set-TaskTextBlockContent -TextBlock $textBlock -Task $task
     }
 
     Exit-EditMode -TextBlock $textBlock -TextBox $TextBox -EditButton $editButton
@@ -1024,6 +1175,64 @@ function New-ActionIconButton {
 
     $button.Content = $icon
     return $button
+}
+
+function New-ActionSymbolButton {
+    param(
+        [string]$Symbol,
+        [string]$ToolTip,
+        [string]$IconColorHex = '#1F2937'
+    )
+
+    $button = [System.Windows.Controls.Button]::new()
+    $button.Width = 24
+    $button.Height = 24
+    $button.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+    $button.Padding = [System.Windows.Thickness]::new(0)
+    $button.Background = [System.Windows.Media.Brushes]::Transparent
+    $button.BorderThickness = [System.Windows.Thickness]::new(0)
+    $button.FocusVisualStyle = $null
+    $button.Cursor = [System.Windows.Input.Cursors]::Hand
+    $button.ToolTip = $ToolTip
+    $button.OverridesDefaultStyle = $true
+    $button.Template = Get-FlatIconButtonTemplate
+
+    $icon = [System.Windows.Controls.TextBlock]::new()
+    $icon.Text = [string]$Symbol
+    $icon.FontFamily = [System.Windows.Media.FontFamily]::new('Segoe UI Symbol')
+    $icon.FontSize = 13
+    $icon.Foreground = New-HexBrush -Hex $IconColorHex
+    $icon.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    $icon.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+
+    $button.Content = $icon
+    return $button
+}
+
+function Set-TaskTextBlockContent {
+    param(
+        [System.Windows.Controls.TextBlock]$TextBlock,
+        [object]$Task
+    )
+
+    if (-not $TextBlock -or $null -eq $Task) {
+        return
+    }
+
+    $baseText = Normalize-TaskText -Text ([string]$Task.text)
+    $TextBlock.Inlines.Clear()
+    $TextBlock.Inlines.Add([System.Windows.Documents.Run]::new($baseText)) | Out-Null
+
+    $partialCount = Get-TaskPartialCompletionCount -Task $Task
+    if ($partialCount -le 0) {
+        return
+    }
+
+    $TextBlock.Inlines.Add([System.Windows.Documents.LineBreak]::new()) | Out-Null
+    $markers = (('● ' * $partialCount).TrimEnd())
+    $markerRun = [System.Windows.Documents.Run]::new($markers)
+    $markerRun.Foreground = New-HexBrush -Hex '#16A34A'
+    $TextBlock.Inlines.Add($markerRun) | Out-Null
 }
 
 function Set-TaskRowVisualStyle {
@@ -1157,6 +1366,14 @@ function New-TaskRowControl {
             Refresh-UI
         })
 
+    $partialButton = New-ActionSymbolButton -Symbol '●' -ToolTip 'Partially complete task' -IconColorHex '#16A34A'
+    $partialButton.Tag = $taskId
+    $partialButton.Add_Click({
+            param($sender, $eventArgs)
+            Partially-Complete-Task -TaskId ([string]$sender.Tag)
+            Refresh-UI
+        })
+
     $deleteButton = New-ActionIconButton -GlyphHex 'E74D' -ToolTip 'Delete task' -IconColorHex '#B91C1C'
     $deleteButton.Tag = $taskId
     $deleteButton.Add_Click({
@@ -1165,6 +1382,7 @@ function New-TaskRowControl {
             Refresh-UI
         })
 
+    $actionPanel.Children.Add($partialButton) | Out-Null
     $actionPanel.Children.Add($completeButton) | Out-Null
     $actionPanel.Children.Add($deleteButton) | Out-Null
     $dock.Children.Add($actionPanel) | Out-Null
@@ -1172,11 +1390,11 @@ function New-TaskRowControl {
     $textGrid = [System.Windows.Controls.Grid]::new()
 
     $textBlock = [System.Windows.Controls.TextBlock]::new()
-    $textBlock.Text = [string]$Task.text
     $textBlock.TextWrapping = [System.Windows.TextWrapping]::Wrap
     $textBlock.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
     $textBlock.Margin = [System.Windows.Thickness]::new(0, 0, 4, 0)
     $textBlock.Cursor = [System.Windows.Input.Cursors]::Arrow
+    Set-TaskTextBlockContent -TextBlock $textBlock -Task $Task
 
     $textBox = [System.Windows.Controls.TextBox]::new()
     $textBox.Text = [string]$Task.text
